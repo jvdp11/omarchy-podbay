@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "author": "jvdp",
   "license": "MIT",
-  "description": "AirPods for Omarchy: pixel-art AirPods Max and AirPods Pro in your theme colours, battery per bud and case, noise control (ANC, Transparency, Adaptive, Off), auto-connect when the case opens and auto-pairing.",
+  "description": "AirPods for Omarchy: pixel-art Max and Pro in your theme colours, battery per bud and case, noise control, and an offer to connect when the case opens. Pairing is manual.",
   "kinds": [
     "service",
     "bar-widget"

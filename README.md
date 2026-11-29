@@ -1,52 +1,45 @@
-<div align="center">
-
-<img src="docs/max-anc.gif" width="280" alt="Pixel-art AirPods Max with noise cancellation rings">
-<img src="docs/pro-music.gif" width="280" alt="Pixel-art AirPods Pro dancing to music">
-
 # Podbay
 
-**AirPods for the [Omarchy](https://omarchy.org) bar.**
-Pixel-art AirPods in your theme colours, battery per bud and case, noise
-control, and AirPods that offer to connect when you open the case.
+AirPods for the [Omarchy](https://omarchy.org) bar: pixel-art AirPods in your
+theme colours, battery per bud and case, noise control, and AirPods that offer
+to connect when you open the case.
 
-*Open the pod bay doors.*
+![Podbay panel](preview.png)
 
-[![Omarchy](https://img.shields.io/badge/Omarchy-4.x-ff9f0a?style=flat-square)](https://omarchy.org)
-[![Shell plugin](https://img.shields.io/badge/shell%20plugin-jvdp.podbay-8fb8de?style=flat-square)](https://omarchyplugins.com)
-[![Quickshell](https://img.shields.io/badge/Quickshell-QML-41cd52?style=flat-square&logo=qt&logoColor=white)](https://quickshell.org)
-[![Python](https://img.shields.io/badge/Python-stdlib%20%2B%20dbus-3776ab?style=flat-square&logo=python&logoColor=white)](bin/podbay-daemon)
-[![BlueZ](https://img.shields.io/badge/BlueZ-5.x-0082fc?style=flat-square&logo=bluetooth&logoColor=white)](https://www.bluez.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-a6dcef?style=flat-square)](LICENSE)
+<img src="docs/max-anc.gif" width="260" alt="Pixel-art AirPods Max with noise cancellation rings">
+<img src="docs/pro-music.gif" width="260" alt="Pixel-art AirPods Pro dancing to music">
 
-</div>
+## Features
 
----
+- **AirPods Max and AirPods Pro:** animated pixel art in your Omarchy theme,
+  redrawn when you switch themes.
+- **Battery:** left, right and case (or the Max's single battery), read from
+  the AirPods.
+- **Noise control:** Off, Transparency, Adaptive, ANC. Set it here, or press
+  the button on the AirPods and Podbay follows.
+- **Asks to connect:** open the case or take the Max out and a notification
+  says *AirPods Max 2 detected · Connect?* with **Connect** and **Ignore**.
+  Connect, and sound and mic move to them; disconnect, and everything goes
+  back. Ignore it or let it time out (15 s) and nothing connects until you put
+  them away and take them out again; the panel still connects them by hand.
+- **Pair with confirmation:** put AirPods in pairing mode, then click Pair
+  beside the device you recognize.
+- **Several pairs:** put them in order of preference; the higher pair wins and
+  takes over. Or set a pair to connect only by hand.
+- **Dances to the music:** sound waves off the Max's cups, an equalizer between
+  the Pro buds, while the panel is open.
 
-## Highlights
+## Requirements
 
-| | |
+| Needs | Ships with Omarchy |
 |---|---|
-| 🎧 **AirPods Max & AirPods Pro** | Animated pixel art for both, drawn in your Omarchy theme and redrawn when you switch themes. |
-| 🔋 **Battery** | Left, right and case (or the Max's single battery), read straight from the AirPods. |
-| 🔇 **Noise control** | Off, Transparency, Adaptive, ANC. Set it here, or press the button on the AirPods and Podbay follows. |
-| ⚡ **Asks to connect** | Open the case or take the Max out: a notification says *AirPods Max 2 detected · Connect?* with **Connect** and **Ignore**. Connect, and sound and mic move to them; disconnect, and everything goes back. Ignore it or let it time out (15 s) and nothing connects until you put them away and take them out again; the panel still connects them by hand. |
-| 🤝 **Pair with confirmation** | Put AirPods in pairing mode, then click Pair beside the device you recognize. |
-| 🗂️ **Several pairs** | Put them in order of preference; the higher pair wins and takes over. Or set a pair to connect only by hand. |
-| 🎶 **Dances to the music** | Sound waves off the Max's cups, an equalizer between the Pro buds, while the panel is open. |
+| Bluetooth adapter with BLE support | hardware |
+| BlueZ (`bluez`) | yes |
+| `python3`, `python-dbus`, `python-gobject` | yes |
+| `pactl` and `parec` (`libpulse`) | yes |
+| `omarchy-audio-output-set-default`, `omarchy-audio-input-set-default`, `omarchy-notification-send` | yes |
 
-## Screenshots
-
-<div align="center">
-
-| Noise cancellation | Music | Pairing |
-|:---:|:---:|:---:|
-| <img src="docs/max-anc.gif" width="260"> | <img src="docs/max-music.gif" width="260"> | <img src="docs/pro-pairing.gif" width="260"> |
-
-<img src="docs/panel-now.png" width="300" alt="Now tab"> <img src="docs/panel-settings.png" width="300" alt="Settings tab">
-
-<img src="docs/bar.png" width="420" alt="Podbay in the bar">
-
-</div>
+If a package is missing, install it with `omarchy pkg add <package>`.
 
 ## Install
 
@@ -55,9 +48,12 @@ omarchy plugin add https://github.com/jvdp11/omarchy-podbay.git --enable
 omarchy bar move jvdp.podbay --after omarchy.bluetooth   # optional: next to Bluetooth
 ```
 
-Needs BlueZ, `python-dbus` and `python-gobject`, all on Omarchy by default.
+## Usage
 
-## Use it
+Screenshots of the panel and bar:
+
+<img src="docs/panel-now.png" width="300" alt="Now tab"> <img src="docs/bar.png" width="300" alt="Podbay in the bar">
+
 
 1. **Pair:** open the panel (click the icon), then
    - **AirPods Pro:** open the case and hold the button on the back,
@@ -74,7 +70,7 @@ Needs BlueZ, `python-dbus` and `python-gobject`, all on Omarchy by default.
 | Middle click | Connect / disconnect |
 
 The icon turns your accent colour while noise cancelling and pulses when there
-are AirPods around to pair. The panel has a **(?)** with all of this.
+are AirPods around to pair. The panel has a **?** button with all of this.
 
 ### Commands
 
@@ -90,7 +86,7 @@ omarchy-shell jvdp.podbay pair          # look for AirPods in pairing mode (90 s
 Bind one to a key in `~/.config/hypr/bindings.lua`, for example
 `o.bind("SUPER + ALT + N", "AirPods mode", 'omarchy-shell jvdp.podbay cycle')`.
 
-### Settings
+## Settings
 
 In the panel's Settings tab, saved in `~/.config/omarchy/omarchy-podbay.json`:
 
@@ -148,22 +144,55 @@ Unknown `0x20xx` ids still work; the kind is guessed from the name or the
 broadcast. Seen one that is wrong? Open an issue with the id from
 `omarchy-shell jvdp.podbay status`.
 
-## Development
+## Troubleshooting
+
+- **No notification when I open the case:** `autoConnect` or `notify` may be off
+  (Settings tab). The pair is also skipped while it is set to connect by hand,
+  and scanning only runs while no AirPods are connected.
+- **Pair does nothing or the AirPods are not listed:** they must be in pairing
+  mode (light flashing white). Unpaired AirPods merely nearby are not offered.
+- **Sound stays on the old output:** check that `pactl` and the
+  `omarchy-audio-*-set-default` commands work, and that `useOutput` is on.
+- **Mic quality drops to call quality:** turn off `useMic` to keep your own mic.
+- **Wrong model or kind:** open an issue with the id from
+  `omarchy-shell jvdp.podbay status`.
+
+## Remove
+
+```bash
+omarchy plugin remove jvdp.podbay
+rm ~/.config/omarchy/omarchy-podbay.json
+rm -r ~/.local/state/podbay
+```
+
+The first file holds your settings; the state directory holds
+`audio-previous.json`, the sound and mic defaults Podbay restores on
+disconnect. Paired AirPods stay in BlueZ; remove them in the Bluetooth settings
+or with `bluetoothctl remove <address>`. Delete any key binding you added to
+`~/.config/hypr/bindings.lua`.
+
+## Develop
 
 ```
 bin/podbay-daemon    BlueZ, proximity adverts, AAP, pairing agent, audio routing
 bin/podbay-levels    music levels for the animation
 Service.qml          runs the daemon, holds state, prefs, notifications, IPC
-BarWidget.qml        bar icon and the panel (Now · Devices · Settings · Help)
+BarWidget.qml        bar icon and the panel (Now, Devices, Settings tabs and a ? help button)
 PodStage.qml         the animated pixel scene
 Sprites.js           generated by tools/sprites.py (edit that)
 ```
 
+- Clone the repo anywhere; run the offline tests with
+  `python3 -B -m unittest discover -s tests`.
 - `tools/sprites.py --preview` regenerates `Sprites.js` and writes a preview PNG.
 - `tools/StagePreview.qml` renders the scene's states off-screen.
 
+New Bluetooth devices always need a device-specific Pair click: nearby
+advertisements and names never approve pairing, and service authorization is
+limited to Bluetooth audio profiles.
+
 ## License
 
-[MIT](LICENSE). Not affiliated with Apple. AirPods is a trademark of Apple Inc.
-
-New Bluetooth devices require a device-specific Pair action. Nearby advertisements and names never approve pairing. Service authorization is limited to Bluetooth audio profiles. Run offline regression checks with `python3 -B -m unittest discover -s tests`.
+MIT, see [LICENSE](LICENSE). Not affiliated with Apple. AirPods is a trademark
+of Apple Inc. Protocol details thanks to
+[LibrePods](https://github.com/kavishdevar/librepods).
