@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Sprites.js" as Sprites
 import "Palette.js" as Palette
@@ -18,8 +19,8 @@ Panel {
   readonly property var svc: bar && bar.shell && bar.shell.serviceFor ? bar.shell.serviceFor("jvdp.podbay") : null
   // Panel content takes the theme's text colour; barForeground (dark over a
   // light wallpaper on a transparent bar) is only for the pill in the bar.
-  readonly property color fg: bar ? bar.foreground : Color.foreground
-  readonly property color accentColor: Color.accent
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accentColor: Commons.Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // ---- Bar --------------------------------------------------------------------
@@ -42,7 +43,7 @@ Panel {
   readonly property var focusNew: svc && !focusDevice
     ? (svc.pairable.length ? svc.pairable[0] : (svc.newNearby.length ? svc.newNearby[0] : null)) : null
   readonly property string stageKind: focusDevice ? focusDevice.kind : (focusNew ? focusNew.kind : "max")
-  readonly property var palette: Palette.make(fg, Color.background, accentColor, svc ? svc.themeColors : {})
+  readonly property var palette: Palette.make(fg, Commons.Color.background, accentColor, svc ? svc.themeColors : {})
 
   function statusLine(d) {
     if (!svc) return ""
@@ -104,10 +105,10 @@ Panel {
         alpha: root.barConnected || root.barCalling ? 1 : 0.55
 
         SequentialAnimation on opacity {
-          running: root.barCalling
+          running: root.barCalling && !Style.reduceMotion
           loops: Animation.Infinite
-          NumberAnimation { to: 0.35; duration: 650; easing.type: Easing.InOutSine }
-          NumberAnimation { to: 1; duration: 650; easing.type: Easing.InOutSine }
+          NumberAnimation { to: 0.35; duration: Style.duration(650); easing.type: Easing.InOutSine }
+          NumberAnimation { to: 1; duration: Style.duration(650); easing.type: Easing.InOutSine }
           onRunningChanged: if (!running) barIcon.opacity = 1
         }
       }
@@ -117,7 +118,7 @@ Panel {
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: root.barBattery + "%"
-        color: root.barBattery <= 20 ? Color.urgent : root.barForeground
+        color: root.barBattery <= 20 ? Commons.Color.urgent : root.barForeground
         font.family: button.fontFamily
         font.pixelSize: button.fontSize
       }
@@ -213,7 +214,7 @@ Panel {
           textFormat: Text.PlainText
           text: !root.svc ? "" : !root.svc.daemonUp ? (root.svc.daemonError || "Starting…")
             : !root.svc.adapter.powered ? "Bluetooth is off" : root.svc.error
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
         }
@@ -334,7 +335,7 @@ Panel {
                   enabled: modeRow.live
                   foreground: root.fg
                   accent: root.accentColor
-                  background: Color.background
+                  background: Commons.Color.background
                   fontFamily: root.fontFamily
                   onClicked: root.svc.setMode(root.focusDevice.address, modelData)
                 }
@@ -548,7 +549,7 @@ Panel {
                     width: rowActions.cellWidth
                     text: armed ? "Sure?" : "Forget"
                     fontSize: Style.font.caption
-                    foreground: armed ? Color.urgent : root.fg
+                    foreground: armed ? Commons.Color.urgent : root.fg
                     fontFamily: root.fontFamily
                     bordered: true
                     onClicked: {

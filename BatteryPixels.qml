@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // One pixel battery: label, ten blocks and the percentage. Blocks fill with
 // the accent colour (urgent at 20 % or less); a charging part pulses its
@@ -11,9 +12,9 @@ Item {
   property int level: -1              // 0..100, -1 = unknown
   property bool charging: false
   property bool approximate: false    // advert-based: 10 % steps
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color urgent: Color.urgent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color urgent: Commons.Color.urgent
   property string fontFamily: Style.font.family
 
   readonly property int blocks: level < 0 ? 0 : Math.max(level > 0 ? 1 : 0, Math.round(level / 10))

@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // A square, pixel-styled button for one listening mode: a pixel icon over
 // a short label. The active mode is filled with the accent colour.
@@ -9,9 +10,9 @@ Item {
   property string mode: "off"
   property bool active: false
   property bool enabled: true
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color background: Color.background
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color background: Commons.Color.background
   property string fontFamily: Style.font.family
 
   signal clicked()
