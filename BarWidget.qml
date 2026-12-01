@@ -80,7 +80,7 @@ Panel {
     text: ""
     hasVisualContent: true
     active: root.barConnected
-    tooltipText: root.opened || !root.svc ? "" : root.svc.statusText()
+    tooltipText: root.opened || !root.svc ? "" : root.svc.tooltipText()
     fixedWidth: vertical ? -1 : content.implicitWidth + Style.spaceReal(horizontalMargin) * 2
     horizontalMargin: 7
 
@@ -101,7 +101,8 @@ Panel {
         anchors.verticalCenter: parent.verticalCenter
         rows: root.barKind === "max" ? Sprites.iconMax : Sprites.iconPro
         size: Style.font.icon
-        color: root.barCalling || root.barQuiet ? root.accentColor : root.barForeground
+        color: root.svc && root.svc.lowBattery ? Commons.Color.urgent
+          : root.barCalling || root.barQuiet ? root.accentColor : root.barForeground
         alpha: root.barConnected || root.barCalling ? 1 : 0.55
 
         SequentialAnimation on opacity {
@@ -114,11 +115,11 @@ Panel {
       }
 
       Text {
-        visible: root.barBattery >= 0 && !button.vertical
+        visible: root.barBattery >= 0 && !button.vertical && !!root.svc && root.svc.barPercent
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: root.barBattery + "%"
-        color: root.barBattery <= 20 ? Commons.Color.urgent : root.barForeground
+        color: root.svc && root.svc.lowBattery ? Commons.Color.urgent : root.barForeground
         font.family: button.fontFamily
         font.pixelSize: button.fontSize
       }
@@ -351,6 +352,70 @@ Panel {
               color: Qt.darker(root.fg, 1.5)
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
+            }
+
+            // Adaptive's noise level, as the AirPods report it (0-100).
+            Column {
+              id: adaptiveBox
+              visible: modeRow.live && root.focusDevice.mode === "adaptive"
+                && root.svc.hasFeature(root.focusDevice, "adaptiveLevel")
+              width: parent.width
+              spacing: Style.space(4)
+              readonly property int level: root.focusDevice && typeof root.focusDevice.adaptiveLevel === "number"
+                ? root.focusDevice.adaptiveLevel : 50
+
+              Item {
+                width: parent.width
+                implicitHeight: adaptiveLabel.implicitHeight
+                Text {
+                  id: adaptiveLabel
+                  textFormat: Text.PlainText
+                  text: "Adaptive noise"
+                  color: root.fg
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  anchors.right: parent.right
+                  textFormat: Text.PlainText
+                  text: Math.round(adaptiveSlider.liveValue) + "%"
+                  color: Qt.darker(root.fg, 1.4)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+              PanelSlider {
+                id: adaptiveSlider
+                bar: root.bar
+                width: parent.width
+                minimum: 0
+                maximum: 100
+                step: 5
+                integer: true
+                value: adaptiveBox.level
+                onReleased: function(v) { root.svc.setAdaptiveLevel(root.focusDevice.address, v) }
+              }
+            }
+
+            Toggle {
+              visible: modeRow.live && root.svc.hasFeature(root.focusDevice, "conversation")
+              width: parent.width
+              label: "Conversation Awareness"
+              description: "Lowers your media and lets voices through when you start talking"
+              checked: !!root.focusDevice && root.focusDevice.conversation === true
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              onClicked: root.svc.setControl(root.focusDevice.address, "conversation", !checked)
+            }
+            Toggle {
+              visible: modeRow.live && root.svc.hasFeature(root.focusDevice, "oneBudAnc")
+              width: parent.width
+              label: "Noise control with one AirPod"
+              description: "Keep Noise Cancellation and Transparency on with only one bud in"
+              checked: !!root.focusDevice && root.focusDevice.oneBudAnc === true
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              onClicked: root.svc.setControl(root.focusDevice.address, "oneBudAnc", !checked)
             }
           }
 
@@ -686,8 +751,9 @@ Panel {
               { h: "CONNECT", t: "Open the case or take the Max out of its case: paired AirPods connect here. Disconnect by hand and Podbay leaves them alone until you put them away and take them out again." },
               { h: "SOUND & MIC", t: "When AirPods connect, sound and microphone move to them; when they disconnect, back to what you had. While the AirPods mic is in use, Bluetooth drops to call quality." },
               { h: "SEVERAL PAIRS", t: "Devices: the higher pair in the list wins when both show up, and takes over from a lower one. Manual pairs only connect when you click Connect." },
-              { h: "LISTENING MODE", t: "Now: Off, Transparency, Adaptive or ANC. Changing it on the AirPods shows up here too." },
-              { h: "BAR", t: "Click: this panel. Right click: next listening mode. Middle click: connect or disconnect. The icon turns accent while noise cancelling and pulses when AirPods are around to pair." }
+              { h: "LISTENING MODE", t: "Now: Off, Transparency, Adaptive or ANC. Changing it on the AirPods shows up here too. Models that have them also get the Adaptive noise slider, Conversation Awareness and noise control with one AirPod." },
+              { h: "EAR DETECTION", t: "Take a bud out and what plays on the AirPods pauses; put it back and the same players resume. Settings: pause on one bud out, only both, or never." },
+              { h: "BAR", t: "Click: this panel. Right click: next listening mode. Middle click: connect or disconnect. The icon turns accent while noise cancelling, the urgent colour when a bud is at 20% or less, and pulses when AirPods are around to pair." }
             ]
             Column {
               required property var modelData
@@ -756,10 +822,52 @@ Panel {
             fontFamily: root.fontFamily
             onClicked: root.svc.setPref("soundReactive", !root.svc.soundReactive)
           }
+          Column {
+            width: parent.width
+            spacing: Style.space(6)
+            Text {
+              textFormat: Text.PlainText
+              text: "Pause when you take them out"
+              color: root.fg
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+            ButtonGroup {
+              options: [
+                { value: "one", label: "One out" },
+                { value: "both", label: "Both out" },
+                { value: "off", label: "Never" }
+              ]
+              value: root.svc ? root.svc.earPause : "one"
+              foreground: root.fg
+              accent: root.accentColor
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onChanged: function(v) { root.svc.setPref("earPause", v) }
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              text: "Pauses what plays on the AirPods; put them back in and the same players resume"
+              color: Qt.darker(root.fg, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+          Toggle {
+            width: parent.width
+            label: "Battery in the bar"
+            description: "Show the lowest bud's percentage beside the icon while connected"
+            checked: root.svc ? root.svc.barPercent : true
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            onClicked: root.svc.setPref("barPercent", !root.svc.barPercent)
+          }
           Toggle {
             width: parent.width
             label: "Notifications"
-            description: "When AirPods connect, pair, or show up nearby"
+            description: "When AirPods connect, pair, run low (10%), or drop while you wear them"
             checked: root.svc ? root.svc.notify : true
             foreground: root.fg
             fontFamily: root.fontFamily

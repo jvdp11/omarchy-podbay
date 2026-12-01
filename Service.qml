@@ -45,6 +45,8 @@ Item {
   property bool useOutput: true   // sound to the AirPods when they connect
   property bool useMic: true      // and their microphone
   property bool soundReactive: true  // pixels dance to the music (panel open only)
+  property string earPause: "one"  // pause media when one bud comes out | both | off
+  property bool barPercent: true   // battery percentage beside the bar icon
   property bool panelOpen: false
   property var levels: []         // 8 bands 0..1 from bin/podbay-levels
   property var order: []          // addresses, most preferred first
@@ -74,6 +76,9 @@ Item {
   }
 
   function setMode(address, mode) { send({ cmd: "mode", address: address, mode: mode }) }
+  function setControl(address, name, on) { send({ cmd: "control", address: address, name: name, on: !!on }) }
+  function setAdaptiveLevel(address, level) { send({ cmd: "adaptiveLevel", address: address, level: Math.round(level) }) }
+  function hasFeature(dev, name) { return !!dev && Array.isArray(dev.features) && dev.features.indexOf(name) >= 0 }
   function connectDevice(address) { send({ cmd: "connect", address: address }) }
   // Yes to the "detected, connect?" notification. Only a pair the daemon
   // offered is connected, so a stray IPC call can't connect anything else.
@@ -198,6 +203,17 @@ Item {
     return vals.length ? Math.min.apply(null, vals) : -1
   }
 
+  // A bud or the Max at 20 % or less and not charging (the case doesn't count):
+  // the bar icon turns the urgent colour.
+  function batteryLow(dev) {
+    if (!dev || !dev.battery) return false
+    var b = dev.battery, c = dev.charging || {}
+    return ["single", "left", "right"].some(function(k) {
+      return typeof b[k] === "number" && b[k] <= 20 && !c[k]
+    })
+  }
+  readonly property bool lowBattery: !!primary && primary.connected && batteryLow(primary)
+
   function statusText() {
     var d = primary
     if (!d) return newNearby.length ? newNearby[0].model + " nearby" : "No AirPods"
@@ -208,17 +224,34 @@ Item {
     return parts.join(" · ")
   }
 
+  // Bar tooltip: name and state, then each battery, then the mode.
+  function tooltipText() {
+    var d = primary
+    if (!d) return statusText()
+    var lines = [d.name + " · " + (d.connected ? "connected" : (d.nearby ? "nearby" : "not connected"))]
+    var b = d.battery || {}, c = d.charging || {}, parts = []
+    var names = { single: d.kind === "max" ? "Battery" : "Buds", left: "L", right: "R", case: "Case" }
+    ;["single", "left", "right", "case"].forEach(function(k) {
+      if (typeof b[k] === "number") parts.push(names[k] + " " + (d.batteryApprox ? "~" : "") + b[k] + "%" + (c[k] ? " ⚡" : ""))
+    })
+    if (parts.length) lines.push(parts.join("  "))
+    if (d.connected && d.mode) lines.push(modeLabel(d.mode)
+      + (d.mode === "adaptive" && typeof d.adaptiveLevel === "number" ? " · " + d.adaptiveLevel + "%" : ""))
+    return lines.join("\n")
+  }
+
   // ---- Internals ------------------------------------------------------------------
 
   function sendSettings() {
     send({ cmd: "settings", autoConnect: autoConnect, autoPair: autoPair, useOutput: useOutput, useMic: useMic,
-           order: effectiveOrder(), manualOnly: manualOnly })
+           earPause: earPause, order: effectiveOrder(), manualOnly: manualOnly })
   }
 
   function savePrefs() {
     prefsFile.setText(JSON.stringify({
       autoConnect: autoConnect, autoPair: autoPair, notify: notify, useOutput: useOutput, useMic: useMic,
-      order: order, manualOnly: manualOnly, lastSeen: lastSeen, soundReactive: soundReactive
+      order: order, manualOnly: manualOnly, lastSeen: lastSeen, soundReactive: soundReactive,
+      earPause: earPause, barPercent: barPercent
     }, null, 2) + "\n")
   }
 
@@ -232,6 +265,8 @@ Item {
     if (typeof p.useOutput === "boolean") useOutput = p.useOutput
     if (typeof p.useMic === "boolean") useMic = p.useMic
     if (typeof p.soundReactive === "boolean") soundReactive = p.soundReactive
+    if (["one", "both", "off"].indexOf(p.earPause) >= 0) earPause = p.earPause
+    if (typeof p.barPercent === "boolean") barPercent = p.barPercent
     if (Array.isArray(p.order)) order = p.order.filter(function(a) { return typeof a === "string" }).slice(0, 32)
     if (Array.isArray(p.manualOnly)) manualOnly = p.manualOnly.filter(function(a) { return typeof a === "string" }).slice(0, 32)
     if (p.lastSeen && typeof p.lastSeen === "object") lastSeen = p.lastSeen
@@ -249,10 +284,14 @@ Item {
 
   property var lastConnected: ({})
 
-  function notifyUser(title, body) {
+  function notifyUser(title, body, urgency) {
     if (!notify) return
-    notifyProc.command = ["omarchy-notification-send", "-g", "󰋋", String(title).slice(0, 80), String(body).slice(0, 160)]
-    notifyProc.running = true
+    Quickshell.execDetached(["omarchy-notification-send", "-g", "󰋋", "-u", urgency || "normal",
+      String(title).slice(0, 80), String(body).slice(0, 160)])
+  }
+
+  function partName(part) {
+    return ({ left: "Left AirPod", right: "Right AirPod", case: "Case", single: "Battery" })[part] || "Battery"
   }
 
   function onState(s) {
@@ -287,6 +326,11 @@ Item {
   function onEvent(e) {
     if (e.event === "offer") offerConnect(e.address, e.title)
     else if (e.event === "paired") notifyUser(String(e.title || "AirPods"), "Paired")
+    else if (e.event === "lowbattery")
+      notifyUser(String(e.title || "AirPods") + " · low battery",
+                 partName(e.part) + " at " + Math.max(0, Math.min(100, Number(e.level) || 0)) + "%", "critical")
+    else if (e.event === "dropped")
+      notifyUser(String(e.title || "AirPods") + " disconnected", "Lost while you were wearing them")
     else if (e.event === "pairingmode")
       notifyUser(String(e.title || "AirPods") + " in pairing mode",
                  autoPair ? "Pairing them here…" : "Open Podbay to pair them")
@@ -358,8 +402,6 @@ Item {
     onLoaded: root.loadTheme(text())
     onFileChanged: reload()
   }
-
-  Process { id: notifyProc }
 
   // Sound levels, only while someone can see them.
   Process {

@@ -19,17 +19,24 @@ What it does:
 
 Commands (stdin, one JSON object per line):
   {"cmd": "mode", "address": "AA:..", "mode": "anc|transparency|adaptive|off"}
+  {"cmd": "control", "address": "AA:..", "name": "conversation|oneBudAnc", "on": true}
+  {"cmd": "adaptiveLevel", "address": "AA:..", "level": 0-100}   in Adaptive mode only
   {"cmd": "connect"|"disconnect"|"pair"|"forget", "address": "AA:.."}
   {"cmd": "accept", "address": "AA:.."}  yes to an offer: connect, taking over
                                          from a pair you prefer less
   {"cmd": "watch", "on": true}          panel open: scan continuously
   {"cmd": "pairwindow", "seconds": 60}  look for a pair in pairing mode
-  {"cmd": "settings", "autoConnect": true, "autoPair": true,
+  {"cmd": "settings", "autoConnect": true, "autoPair": true, "earPause": "one|both|off",
    "order": ["AA:..", ...],              preference, first = most wanted
    "manualOnly": ["AA:..", ...]}         pairs that are never offered
 
 Events (stdout): {"type": "event", "event": "offer", "address": "AA:..", "title": "…"}
-asks the shell to offer connecting that pair; also nearby, pairingmode, pairing, paired.
+asks the shell to offer connecting that pair; also nearby, pairingmode, pairing, paired,
+lowbattery (title, part, level) and dropped (title: lost while worn).
+
+Ear detection: a bud out pauses the MPRIS players that were playing on the
+AirPods (earPause "one"), or only once both are out ("both"); both back in
+resumes exactly the players it paused.
 """
 import json
 import os
@@ -70,16 +77,96 @@ MODELS = {
     0x2013: ("AirPods (3rd gen)", "buds", []),
     0x2019: ("AirPods 4", "buds", []),
     0x201B: ("AirPods 4 (ANC)", "buds", ANC4),
+    0x2030: ("AirPods 5", "buds", ANC4),
+    0x2036: ("AirPods 5", "buds", ANC4),
     0x200E: ("AirPods Pro", "pro", ANC3),
     0x2014: ("AirPods Pro 2", "pro", ANC4),
     0x2024: ("AirPods Pro 2 (USB-C)", "pro", ANC4),
-    0x2027: ("AirPods Pro 3", "pro", ANC4),
+    0x2027: ("AirPods Pro 3", "pro", ANC4[1:]),  # ignores Off (per Pods)
     0x200A: ("AirPods Max", "max", ANC3),
     0x201F: ("AirPods Max (USB-C)", "max", ANC3),
     0x202D: ("AirPods Max 2", "max", ANC4),  # seen; single battery, no case
 }
 MODE_BYTE = {"off": 1, "anc": 2, "transparency": 3, "adaptive": 4}
 MODE_NAME = {v: k for k, v in MODE_BYTE.items()}
+
+# Extra AAP controls (opcode 0x09 settings), per model, after Pods'
+# (github.com/superultrainc/pods) capability table. Switches are 1 = on, 2 = off;
+# the adaptive level is a percentage and only applies in Adaptive mode.
+CONTROL_ID = {"conversation": 0x28, "oneBudAnc": 0x1B}
+CONTROL_NAME = {v: k for k, v in CONTROL_ID.items()}
+ADAPTIVE_LEVEL_ID = 0x2E
+_H2 = ("adaptiveLevel", "conversation")
+FEATURES = {
+    0x201B: _H2 + ("oneBudAnc",), 0x2030: _H2 + ("oneBudAnc",), 0x2036: _H2 + ("oneBudAnc",),
+    0x200E: ("oneBudAnc",),
+    0x2014: _H2 + ("oneBudAnc",), 0x2024: _H2 + ("oneBudAnc",), 0x2027: _H2 + ("oneBudAnc",),
+    0x202D: _H2,
+}
+
+EAR_PAUSE = ("one", "both", "off")  # pause when one bud comes out / when both do / never
+BOTH_OUT_SETTLE = 1.2    # s both buds must stay out ("both"): a bud passed hand to case reads out briefly
+LOW_BATTERY = 10         # % at or below which a part warns once, off charge
+LOW_BATTERY_RESET = 15   # % that re-arms the warning
+SLEEP_GRACE = 20         # s after resume in which a lost connection is not "dropped while worn"
+
+
+class EarPause:
+    """Which media to pause or resume as buds come out and go back in (after Pods'
+    ear policy). Feed it the number of buds in an ear; it answers "pause",
+    "resume" or None. With "both", a pause waits BOTH_OUT_SETTLE first:
+    `due(now)` says when."""
+
+    def __init__(self):
+        self.worn = None       # buds in an ear by the last report; None before the first
+        self.settle_at = None  # "both": pause at this time unless a bud comes back
+
+    def change(self, worn, behavior, now):
+        was, self.worn = self.worn, worn
+        if was is None or worn == was:
+            return None
+        if worn == 2:
+            self.settle_at = None
+            return "resume"
+        if behavior == "one" and worn < was:
+            return "pause"
+        if behavior == "both" and worn == 0:
+            self.settle_at = now + BOTH_OUT_SETTLE
+            return None
+        if was == 0 and behavior != "one":
+            self.settle_at = None
+            return "resume"
+        return None
+
+    def due(self, now):
+        if self.settle_at is not None and now >= self.settle_at:
+            self.settle_at = None
+            return "pause"
+        return None
+
+
+class BatteryLatch:
+    """One low-battery warning per part as it falls to LOW_BATTERY off charge;
+    charging or LOW_BATTERY_RESET re-arms it."""
+
+    def __init__(self):
+        self.warned = set()
+
+    def due(self, battery, charging):
+        out = []
+        for part, level in battery.items():
+            if charging.get(part):
+                self.warned.discard(part)
+            elif level <= LOW_BATTERY and part not in self.warned:
+                self.warned.add(part)
+                out.append((part, level))
+            elif level >= LOW_BATTERY_RESET:
+                self.warned.discard(part)
+        return out
+
+
+def worn_count(ear):
+    return sum(1 for e in (ear or [])[:2] if e == "ear")
 
 AAP_HANDSHAKE = bytes.fromhex("00000400010002000000000000000000")
 AAP_FEATURES = bytes.fromhex("040004004d00ff00000000000000")
@@ -420,8 +507,15 @@ class Daemon:
         self.periodic_until = 0
         self.next_periodic = time.time() + 3
         self.settings = {"autoConnect": True, "autoPair": False, "useOutput": True, "useMic": True,
-                         "order": [], "manualOnly": []}
+                         "earPause": "one", "order": [], "manualOnly": []}
         self.audio = Audio()
+        self.ear = {}           # path -> EarPause
+        self.batt_latch = {}    # path -> BatteryLatch
+        self.paused = []        # MPRIS players we paused (unique bus names), resumed when the buds go back in
+        self.quiet_off = set()  # paths whose next disconnect is ours (take-over, forget): no "dropped" notice
+        self.sleeping = False
+        self.resumed_at = 0
+        self._session = None
         self.error = ""
         self.last_out = ""
         self.emit_pending = False
@@ -434,6 +528,7 @@ class Daemon:
         self.bus.add_signal_receiver(self._props_changed, "PropertiesChanged", PROPS,
                                      bus_name=BLUEZ, path_keyword="path")
         self.bus.add_signal_receiver(self._name_owner, "NameOwnerChanged", "org.freedesktop.DBus", arg0=BLUEZ)
+        self.bus.add_signal_receiver(self._prepare_for_sleep, "PrepareForSleep", "org.freedesktop.login1.Manager")
 
         self.agent = Agent(self.bus, self)
         try:
@@ -456,6 +551,23 @@ class Daemon:
         if old:   # bluetoothd went away or was replaced: our objects and agent are stale, the shell respawns us
             log("bluetoothd restarted, exiting")
             loop.quit()
+
+    def _prepare_for_sleep(self, going):
+        self.sleeping = bool(going)
+        if not going:
+            self.resumed_at = time.time()
+
+    def _maybe_dropped(self, path):
+        """The connection went while a bud was in an ear and nobody asked for it:
+        out of range, or the Bluetooth link failed. Not around suspend, a manual
+        disconnect, a take-over by a preferred pair, or Bluetooth switched off."""
+        worn = worn_count(self.live.get(path, {}).get("ear"))
+        ours = path in self.manual_off or path in self.quiet_off
+        self.quiet_off.discard(path)
+        if (not worn or ours or self.sleeping or time.time() - self.resumed_at < SLEEP_GRACE
+                or not self.adapter.get("Powered")):
+            return
+        self.event("dropped", title=self._title(path))
 
     def _ifaces_added(self, path, ifaces):
         path = str(path)
@@ -507,9 +619,11 @@ class Daemon:
         if "Connected" in changed and is_airpods(p):
             if changed["Connected"] and not was_connected:
                 self.manual_off.discard(path)
+                self.quiet_off.discard(path)
                 GLib.timeout_add(1500, lambda: self._start_aap(path) and False)
                 self._route_audio(path)
             elif not changed["Connected"]:
+                self._maybe_dropped(path)
                 self._stop_aap(path)
                 if not any(d.get("Connected") and is_airpods(d) for d in self.devices.values()):
                     GLib.timeout_add(800, lambda: self.audio.give_back() or False)
@@ -639,6 +753,7 @@ class Daemon:
         def done():
             for q in replace:
                 if q != path and self.devices.get(q, {}).get("Connected"):
+                    self.quiet_off.add(q)
                     self._dev(q).Disconnect(reply_handler=lambda: None,
                                             error_handler=self._fail("Disconnect", q), timeout=15)
 
@@ -671,6 +786,7 @@ class Daemon:
         self._dev(path).Pair(reply_handler=paired, error_handler=self._fail("Pair", path), timeout=60)
 
     def forget(self, path):
+        self.quiet_off.add(path)
         self._stop_aap(path)
         try:
             dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), ADAPTER).RemoveDevice(path)
@@ -688,6 +804,105 @@ class Daemon:
         # Optimistic; the AirPods confirm with a notification.
         self.live.setdefault(path, {})["mode"] = mode
         self.emit()
+
+    def _features(self, path):
+        return FEATURES.get(pid_from_modalias(self.devices.get(path, {}).get("Modalias")), ())
+
+    def _send_setting(self, path, ident, value):
+        conn = self.aap.get(path)
+        if not conn or not conn.send(bytes.fromhex("040004000900") + bytes([ident, value, 0, 0, 0])):
+            self.error = "That needs the AirPods connected"
+            self.emit()
+            return False
+        return True
+
+    def set_control(self, path, name, on):
+        """Conversation Awareness or One-Bud ANC, on models that have it."""
+        if name not in CONTROL_ID or name not in self._features(path):
+            return
+        if self._send_setting(path, CONTROL_ID[name], 1 if on else 2):
+            self.live.setdefault(path, {})[name] = bool(on)
+            self.emit()
+
+    def set_adaptive_level(self, path, level):
+        """How much Adaptive lets through, 0-100; only while in Adaptive mode."""
+        st = self.live.get(path, {})
+        if "adaptiveLevel" not in self._features(path) or st.get("mode") != "adaptive":
+            return
+        level = max(0, min(100, int(level)))
+        if self._send_setting(path, ADAPTIVE_LEVEL_ID, level):
+            st["adaptiveLevel"] = level
+            self.emit()
+
+    # ---- Ear detection: pause and resume media -------------------------------------
+
+    def _session_bus(self):
+        if self._session is None:
+            try:
+                self._session = dbus.SessionBus()
+            except dbus.DBusException as e:
+                log("session bus", e)
+        return self._session
+
+    def _players(self):
+        """(unique name, PlaybackStatus) of every MPRIS player on the session bus."""
+        bus = self._session_bus()
+        if not bus:
+            return []
+        out = []
+        try:
+            names = bus.list_names()
+        except dbus.DBusException as e:
+            log("mpris", e)
+            return []
+        for name in names:
+            if not str(name).startswith("org.mpris.MediaPlayer2."):
+                continue
+            try:
+                owner = str(bus.get_name_owner(name))
+                props = dbus.Interface(bus.get_object(owner, "/org/mpris/MediaPlayer2"), PROPS)
+                status = str(props.Get("org.mpris.MediaPlayer2.Player", "PlaybackStatus", timeout=2))
+            except dbus.DBusException:
+                continue
+            out.append((owner, status))
+        return out
+
+    def _player_call(self, owner, method):
+        try:
+            player = dbus.Interface(self._session.get_object(owner, "/org/mpris/MediaPlayer2"),
+                                    "org.mpris.MediaPlayer2.Player")
+            getattr(player, method)(timeout=2)
+            return True
+        except dbus.DBusException as e:
+            log("mpris", method, owner, e)
+            return False
+
+    def _plays_here(self, path):
+        """Sound goes to these AirPods (else a bud coming out has nothing to pause)."""
+        key = str(self.devices.get(path, {}).get("Address", "")).replace(":", "_")
+        return bool(key) and self.audio._default("sink").startswith("bluez_output." + key)
+
+    def _ear_action(self, path, action):
+        if action == "pause":
+            if not self._plays_here(path):
+                return
+            for owner, status in self._players():
+                if status == "Playing" and owner not in self.paused and self._player_call(owner, "Pause"):
+                    self.paused.append(owner)
+            del self.paused[:-32]
+        elif action == "resume":
+            # Only what we paused, and only if it is still paused (not stopped or playing again).
+            paused, self.paused = self.paused, []
+            status = dict(self._players())
+            for owner in paused:
+                if status.get(owner) == "Paused":
+                    self._player_call(owner, "Play")
+
+    def _on_ear(self, path, ear):
+        behavior = self.settings.get("earPause", "one")
+        act = self.ear.setdefault(path, EarPause()).change(worn_count(ear), behavior, time.time())
+        if act:
+            self._ear_action(path, act)
 
     def _route_audio(self, path, tries=20):
         """Sound and mic to the pair; retried while PipeWire creates the nodes."""
@@ -717,6 +932,9 @@ class Daemon:
             conn.close()
         self.aap_retries.pop(path, None)
         self.live.pop(path, None)
+        # A lost pair forgets what it paused: resuming later would surprise.
+        if self.ear.pop(path, None) is not None:
+            self.paused = []
 
     def on_aap_state(self, path, up, conn=None):
         if conn is not None and self.aap.get(path) is not conn:
@@ -754,12 +972,19 @@ class Daemon:
                 i += 5
             if batt:
                 st["battery"], st["charging"] = batt, chg
+                for part, level in self.batt_latch.setdefault(path, BatteryLatch()).due(batt, chg):
+                    self.event("lowbattery", title=self._title(path), part=part, level=level)
         elif op == 0x06 and len(data) >= 8:  # ear detection
             where = {0: "ear", 1: "out", 2: "case"}
             st["ear"] = [where.get(data[6], "?"), where.get(data[7], "?")]
+            self._on_ear(path, st["ear"])
         elif op == 0x09 and len(data) >= 8:  # control setting
             if data[6] == 0x0D and data[7] in MODE_NAME:
                 st["mode"] = MODE_NAME[data[7]]
+            elif data[6] in CONTROL_NAME and data[7] in (1, 2):
+                st[CONTROL_NAME[data[6]]] = data[7] == 1
+            elif data[6] == ADAPTIVE_LEVEL_ID and data[7] <= 100:
+                st["adaptiveLevel"] = data[7]
         self.emit()
         return False
 
@@ -784,6 +1009,9 @@ class Daemon:
 
     def _tick(self):
         now = time.time()
+        for path, ear in list(self.ear.items()):
+            if ear.due(now):
+                self._ear_action(path, "pause")
         # Forget pairs that went quiet (case closed, Max put away).
         gone = [m for m, v in self.nearby.items() if now - v["seen"] > NEARBY_TTL]
         for m in gone:
@@ -887,6 +1115,9 @@ class Daemon:
                 "aap": bool(live.get("aap")), "mode": live.get("mode", ""),
                 "battery": battery or {}, "charging": charging or {}, "batteryApprox": approx,
                 "ear": live.get("ear", []),
+                "features": list(FEATURES.get(pid, ())),
+                "conversation": live.get("conversation"), "oneBudAnc": live.get("oneBudAnc"),
+                "adaptiveLevel": live.get("adaptiveLevel"),
                 "rank": self._rank(path),
                 "autoConnect": str(p.get("Address", "")).upper() not in
                                {a.upper() for a in self.settings.get("manualOnly", [])},
@@ -972,6 +1203,8 @@ class Daemon:
             for k in ("autoConnect", "useOutput", "useMic"):
                 if isinstance(cmd.get(k), bool):
                     self.settings[k] = cmd[k]
+            if cmd.get("earPause") in EAR_PAUSE:
+                self.settings["earPause"] = cmd["earPause"]
             for k in ("order", "manualOnly"):
                 if isinstance(cmd.get(k), list):
                     self.settings[k] = [str(a)[:17] for a in cmd[k][:32]]
@@ -990,6 +1223,10 @@ class Daemon:
             self.forget(path)
         elif path and c == "mode":
             self.set_mode(path, str(cmd.get("mode")))
+        elif path and c == "control" and isinstance(cmd.get("on"), bool):
+            self.set_control(path, str(cmd.get("name")), cmd["on"])
+        elif path and c == "adaptiveLevel" and isinstance(cmd.get("level"), (int, float)):
+            self.set_adaptive_level(path, cmd["level"])
         elif path and c == "route":
             self._route_audio(path)
         elif c == "clearerror":

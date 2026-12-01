@@ -16,7 +16,15 @@ to connect when you open the case.
 - **Battery:** left, right and case (or the Max's single battery), read from
   the AirPods.
 - **Noise control:** Off, Transparency, Adaptive, ANC. Set it here, or press
-  the button on the AirPods and Podbay follows.
+  the button on the AirPods and Podbay follows. On models that have them: the
+  Adaptive noise slider, Conversation Awareness, and noise control with one
+  AirPod in.
+- **Ear detection:** take a bud out and what plays on the AirPods pauses; put
+  it back and exactly those players resume. Pause on one bud out, only when
+  both are out, or never.
+- **Battery warnings:** a notification when a bud, the case or the Max falls
+  to 10 % off charge, and when the AirPods drop while you wear them. The bar
+  icon turns the urgent colour when a bud is at 20 % or less.
 - **Asks to connect:** open the case or take the Max out and a notification
   says *AirPods Max 2 detected · Connect?* with **Connect** and **Ignore**.
   Connect, and sound and mic move to them; disconnect, and everything goes
@@ -96,7 +104,9 @@ In the panel's Settings tab, saved in `~/.config/omarchy/omarchy-podbay.json`:
 | `autoPair` | `false` | Legacy setting; automatic pairing is disabled even if an old file says true |
 | `useOutput` / `useMic` | `true` | Move sound / microphone to the AirPods |
 | `soundReactive` | `true` | Pixels dance to the music (panel open only) |
-| `notify` | `true` | Notifications on connect, pairing mode and pair. Unpaired AirPods merely nearby (often a colleague's) stay silent |
+| `earPause` | `"one"` | Pause media when one bud comes out, `"both"` are out, or `"off"` |
+| `barPercent` | `true` | Battery percentage beside the bar icon |
+| `notify` | `true` | Notifications on connect, pairing mode, pair, low battery and a drop while worn. Unpaired AirPods merely nearby (often a colleague's) stay silent |
 | `order`, `manualOnly` | | Order of preference, hand-only pairs (Devices tab) |
 
 While the AirPods microphone is in use, Bluetooth drops to call quality. That
@@ -125,7 +135,12 @@ is Bluetooth headsets on any OS; turn off `useMic` to keep your own mic.
   that pairing request and Bluetooth audio services.
 - **Noise control, battery, ears:** AAP, Apple's accessory protocol, on L2CAP
   PSM `0x1001`. Protocol details thanks to
-  [LibrePods](https://github.com/kavishdevar/librepods).
+  [LibrePods](https://github.com/kavishdevar/librepods); the extra controls,
+  per-model capabilities, ear-pause and low-battery rules follow
+  [Pods](https://github.com/superultrainc/pods) (MIT).
+- **Pausing media:** MPRIS over the session bus. Only players that were
+  playing, and only while sound goes to the AirPods; resume touches only those
+  players, and only if they are still paused.
 - **Music:** `bin/podbay-levels` reads what is playing (`parec`), splits it into
   eight bands with Goertzel filters, about 20 times a second. It only runs while
   the panel is open.
@@ -139,6 +154,7 @@ is Bluetooth headsets on any OS; turn off `useMic` to keep your own mic.
 | AirPods Max / Max (USB-C) | `0x200A` `0x201F` | over-ear |
 | AirPods Max 2 | `0x202D` (confirmed) | over-ear |
 | AirPods 1–4 | `0x2002` `0x200F` `0x2013` `0x2019` `0x201B` | case + buds |
+| AirPods 5 | `0x2030` `0x2036` (unconfirmed) | case + buds |
 
 Unknown `0x20xx` ids still work; the kind is guessed from the name or the
 broadcast. Seen one that is wrong? Open an issue with the id from
