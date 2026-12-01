@@ -47,7 +47,7 @@ to connect when you open the case.
 | `pactl` and `parec` (`libpulse`) | yes |
 | `omarchy-audio-output-set-default`, `omarchy-audio-input-set-default`, `omarchy-notification-send` | yes |
 
-If a package is missing, install it with `omarchy pkg add <package>`.
+All of these ship with Omarchy, so there is nothing extra to install.
 
 ## Install
 
