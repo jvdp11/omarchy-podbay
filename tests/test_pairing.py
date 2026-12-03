@@ -85,8 +85,8 @@ class PairingTests(unittest.TestCase):
     def test_appearing_pair_is_offered_once_and_never_connected(self):
         fake = self._appearing()
         offer = method("Daemon", "_auto_connect")
-        offer(fake, 0x202D)
-        offer(fake, 0x202D)  # still around, or back before it counted as gone
+        offer(fake, ["max"])
+        offer(fake, ["max"])  # still around, or back before it counted as gone
         fake.connect.assert_not_called()
         fake.event.assert_called_once_with("offer", address="70:F9:4A:00:00:01", title="AirPods Max 2")
 
@@ -95,7 +95,7 @@ class PairingTests(unittest.TestCase):
         for fake in (self._appearing(settings={"autoConnect": False, "manualOnly": [], "order": []}),
                      self._appearing(settings={"autoConnect": True, "manualOnly": ["70:f9:4a:00:00:01"], "order": []}),
                      self._appearing(manual_off={"max"})):
-            offer(fake, 0x202D)
+            offer(fake, ["max"])
             fake.event.assert_not_called()
             fake.connect.assert_not_called()
 

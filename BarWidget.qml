@@ -52,7 +52,7 @@ Panel {
       if (svc.pairable.some(function(p) { return p.pairing })) return "Pairing…"
       if (svc.inPairingMode.length) return "Pairing mode · finding it over Bluetooth…"
       if (svc.pairable.length) return "Ready to pair"
-      if (svc.newNearby.length) return svc.newNearby[0].model + " nearby · not paired here"
+      if (svc.newNearby.length) return svc.newNearby[0].model + " nearby"
       if (svc.lookingForPair) return "Looking for AirPods in pairing mode"
       return "No AirPods paired yet"
     }

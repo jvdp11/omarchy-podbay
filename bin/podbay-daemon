@@ -172,6 +172,8 @@ AAP_HANDSHAKE = bytes.fromhex("00000400010002000000000000000000")
 AAP_FEATURES = bytes.fromhex("040004004d00ff00000000000000")
 AAP_NOTIFY = bytes.fromhex("040004000f00ffffffff")
 AAP_HEADER = bytes.fromhex("04000400")
+AAP_KEYS_REQUEST = bytes.fromhex("0400040030000500")  # answered by op 0x31: IRK + encryption key
+KEY_IRK = 0x01
 
 NEARBY_TTL = 45          # s without an advert before a pair counts as gone (> PERIODIC_EVERY)
 PERIODIC_EVERY = 30      # s between background LE scans
@@ -181,6 +183,10 @@ PAIR_WINDOW_GAP = 600    # s before an unknown pair nearby opens another pairing
 PAIRING_MODE_TTL = 30    # s a pairing-mode advert counts
 PAIRING_MODE_MAX = 32    # addresses remembered (adverts are unauthenticated), oldest dropped
 PAIRING_EVENT_GAP = 60   # s between "pairingmode" events for one address
+GUESS_RSSI = -60         # dBm: a pair without a known key counts as ours only this close
+RPA_CACHE_MAX = 256      # advert addresses whose owner we remember (they rotate)
+KEYS_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                         "podbay", "keys.json")
 AAP_RETRIES = 5          # reconnects of the AAP channel while the device stays connected
 STDIN_MAX = 1 << 20      # bytes of one unfinished command line
 
@@ -325,6 +331,94 @@ def nib(v):
     return None if v > 10 else v * 10
 
 
+# ---- Which pair an advert comes from ----------------------------------------
+# Proximity adverts carry no identity: just the model, from a random address.
+# That address is a Bluetooth "resolvable private address": its upper half is
+# random, its lower half a hash of it under the pair's IRK (identity resolving
+# key), which the pair hands out over AAP. With the key we can tell our pair
+# from anyone else's AirPods of the same model. No AES in the stdlib, and one
+# block per new address is all we need, so a small AES-128 lives here.
+
+def _aes_tables():
+    sbox, p, q = [0] * 256, 1, 1
+    while True:
+        p ^= (p << 1) ^ (0x1B if p & 0x80 else 0)
+        p &= 0xFF
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
+        sbox[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+AES_SBOX = _aes_tables()
+
+
+def _xtime(b):
+    return ((b << 1) ^ 0x1B) & 0xFF if b & 0x80 else b << 1
+
+
+def aes128_encrypt(key, block):
+    """One 16-byte block, AES-128 (FIPS-197)."""
+    sb = AES_SBOX
+    w = list(key)
+    rcon = 1
+    for i in range(16, 176, 4):
+        t = w[i - 4:i]
+        if i % 16 == 0:
+            t = [sb[t[1]] ^ rcon, sb[t[2]], sb[t[3]], sb[t[0]]]
+            rcon = _xtime(rcon)
+        w += [w[i - 16 + j] ^ t[j] for j in range(4)]
+    s = [b ^ k for b, k in zip(block, w[:16])]
+    for rnd in range(1, 11):
+        s = [sb[b] for b in s]
+        s = [s[(i + 4 * (i % 4)) % 16] for i in range(16)]  # ShiftRows (column-major state)
+        if rnd < 10:
+            m = []
+            for c in range(4):
+                a = s[4 * c:4 * c + 4]
+                x = a[0] ^ a[1] ^ a[2] ^ a[3]
+                m += [a[j] ^ x ^ _xtime(a[j] ^ a[(j + 1) % 4]) for j in range(4)]
+            s = m
+        s = [b ^ k for b, k in zip(s, w[16 * rnd:16 * rnd + 16])]
+    return bytes(s)
+
+
+def rpa_matches(address, irk):
+    """Is `address` ("AA:BB:..") a resolvable private address made with `irk`?
+    The key goes both byte orders: Bluetooth sends keys little-endian, and the
+    odds of a stranger's address passing either are 2 in 16 million."""
+    try:
+        a = bytes.fromhex(str(address).replace(":", ""))
+    except ValueError:
+        return False
+    if len(a) != 6 or len(irk) != 16 or (a[0] >> 6) != 0b01:
+        return False
+    prand, hsh = a[:3], a[3:]
+    return any(aes128_encrypt(k, bytes(13) + prand)[13:] == hsh for k in (bytes(irk), bytes(irk)[::-1]))
+
+
+def parse_keys(data):
+    """AAP op 0x31 (answer to AAP_KEYS_REQUEST) -> {key type: bytes}."""
+    keys, i = {}, 7
+    for _ in range(data[6] if len(data) > 6 else 0):
+        if i + 4 > len(data):
+            break
+        kind, length = data[i], data[i + 2] | (data[i + 3] << 8)
+        if i + 4 + length > len(data):
+            break
+        keys[kind] = bytes(data[i + 4:i + 4 + length])
+        i += 4 + length
+    return keys
+
+
 def parse_proximity(data):
     """Apple proximity-pairing advert (type 0x07) -> dict, or None."""
     if len(data) < 10 or data[0] != 0x07:
@@ -448,7 +542,7 @@ class AAP:
             GLib.idle_add(self.d.on_aap_state, self.path, False, self)
             return
         try:
-            for pkt in (AAP_HANDSHAKE, AAP_FEATURES, AAP_NOTIFY):
+            for pkt in (AAP_HANDSHAKE, AAP_FEATURES, AAP_NOTIFY, AAP_KEYS_REQUEST):
                 self.sock.send(pkt)
                 time.sleep(0.15)
             GLib.idle_add(self.d.on_aap_state, self.path, True, self)
@@ -488,7 +582,9 @@ class Daemon:
         self.devices = {}       # path -> Device1 props (plus "Battery")
         self.adapter_path = None
         self.adapter = {}
-        self.nearby = {}        # model id -> advert dict + "seen"
+        self.nearby = {}        # paired path (proven by its IRK) or ("?", model id) -> advert dict + "seen"
+        self.irks = self._load_keys()  # classic address -> IRK the pair gave us over AAP
+        self.rpa_owner = {}     # advert address -> classic address of the pair it resolves to, or None
         self.aap = {}           # path -> AAP
         self.aap_retries = {}   # path -> reconnects tried since the channel last came up
         self.stdin_buf = b""
@@ -643,6 +739,8 @@ class Daemon:
             return
         info["rssi"] = int(props.get("RSSI", -100))
         model = info["model"]
+        owner = self._owner(path, props)
+        key = owner or ("?", model)
         if info["pairingMode"]:
             # Held the button: find it over classic Bluetooth (only that bearer
             # pairs headphones), scanning classic-only for a moment.
@@ -652,12 +750,13 @@ class Daemon:
             if fresh:
                 self.bredr_until = now + 20
                 self.event("pairingmode", title=info["title"], device=info["kind"])
-        appeared = model not in self.nearby
+        appeared = key not in self.nearby
         info["seen"] = time.time()
-        self.nearby[model] = info
+        info["owner"] = owner
+        self.nearby[key] = info
         if appeared:
             self.event("nearby", title=info["title"], device=info["kind"])
-            self._auto_connect(model)
+            self._auto_connect([q for q in self._paired_of_model(model) if self._near(q, model)[1] is info])
             now = time.time()
             if not self._paired_of_model(model) and now - self.pair_window_at.get(model, 0) > PAIR_WINDOW_GAP:
                 # A pair we don't know: look for it in pairing mode for a minute.
@@ -666,6 +765,53 @@ class Daemon:
                 self.pair_window_at[model] = now
                 self.pair_until = max(self.pair_until, now + 60)
         self.emit()
+
+    def _owner(self, path, props):
+        """The paired pair an advert comes from, or None: someone else's, or
+        ours before we have its key."""
+        p = self.devices.get(path, props)
+        if p.get("Paired") and is_airpods(p):
+            return path   # BlueZ resolved the address itself
+        addr = str(props.get("Address", "")).upper()
+        if addr not in self.rpa_owner:
+            if len(self.rpa_owner) >= RPA_CACHE_MAX:
+                self.rpa_owner.pop(next(iter(self.rpa_owner)))
+            self.rpa_owner[addr] = next((a for a, irk in self.irks.items() if rpa_matches(addr, irk)), None)
+        owner = self._path_for(self.rpa_owner[addr]) if self.rpa_owner[addr] else None
+        return owner if owner and self.devices[owner].get("Paired") else None
+
+    def _near(self, path, pid):
+        """(key, advert) that says this paired pair is here, or (None, None).
+        A pair whose key we have is here only on an advert its key resolves.
+        One we have no key for yet (never connected since) falls back to any
+        advert of its model, and only from close by."""
+        if path in self.nearby:
+            return path, self.nearby[path]
+        addr = str(self.devices.get(path, {}).get("Address", "")).upper()
+        v = self.nearby.get(("?", pid))
+        if pid is None or addr in self.irks or not v or v["rssi"] < GUESS_RSSI:
+            return None, None
+        return ("?", pid), v
+
+    def _load_keys(self):
+        try:
+            with open(KEYS_FILE) as f:
+                return {str(a).upper(): bytes.fromhex(k) for a, k in json.load(f).items()
+                        if len(bytes.fromhex(k)) == 16}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+
+    def _save_keys(self):
+        """Keys identify the pair wherever it goes: owner-only file."""
+        try:
+            os.makedirs(os.path.dirname(KEYS_FILE), exist_ok=True)
+            tmp = KEYS_FILE + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({a: k.hex() for a, k in self.irks.items()}, f)
+            os.replace(tmp, KEYS_FILE)
+        except OSError as e:
+            log("keys", e)
 
     def _note_pairing_mode(self, address, model, now):
         """Remember a pairing-mode advert; True when it is worth an event. The address comes
@@ -696,15 +842,15 @@ class Daemon:
     def _connected_airpods(self):
         return [q for q, d in self.devices.items() if d.get("Connected") and is_airpods(d)]
 
-    def _auto_connect(self, model):
-        """A paired pair appeared. Offer to connect it (never connect by
-        itself), unless a pair you prefer is already connected. Once per
-        appearance: no answer counts as no."""
+    def _auto_connect(self, candidates):
+        """A paired pair appeared (candidates: the paths that advert stands
+        for). Offer to connect it (never connect by itself), unless a pair you
+        prefer is already connected. Once per appearance: no answer counts as no."""
         if not self.settings["autoConnect"]:
             return
         manual = {a.upper() for a in self.settings.get("manualOnly", [])}
         connected = self._connected_airpods()
-        for path in sorted(self._paired_of_model(model), key=self._rank):
+        for path in sorted(candidates, key=self._rank):
             p = self.devices[path]
             if p.get("Connected") or path in self.manual_off or path in self.offered:
                 continue
@@ -985,6 +1131,14 @@ class Daemon:
                 st[CONTROL_NAME[data[6]]] = data[7] == 1
             elif data[6] == ADAPTIVE_LEVEL_ID and data[7] <= 100:
                 st["adaptiveLevel"] = data[7]
+        elif op == 0x31:  # proximity keys
+            irk = parse_keys(data).get(KEY_IRK)
+            addr = str(self.devices.get(path, {}).get("Address", "")).upper()
+            if irk and len(irk) == 16 and addr and self.irks.get(addr) != irk:
+                self.irks[addr] = irk
+                self.rpa_owner.clear()
+                self._save_keys()
+                log("identity key stored for", addr)
         self.emit()
         return False
 
@@ -1003,7 +1157,7 @@ class Daemon:
         if now < self.periodic_until:
             # An unpaired pair is around: include classic inquiry, which is
             # the only way to see it once it is put in pairing mode.
-            new_nearby = any(not self._paired_of_model(m) for m in self.nearby)
+            new_nearby = any(not self._paired_of_model(v["model"]) for v in self.nearby.values())
             return "auto" if (new_nearby and self.settings["autoPair"]) else "le"
         return None
 
@@ -1013,10 +1167,13 @@ class Daemon:
             if ear.due(now):
                 self._ear_action(path, "pause")
         # Forget pairs that went quiet (case closed, Max put away).
-        gone = [m for m, v in self.nearby.items() if now - v["seen"] > NEARBY_TTL]
-        for m in gone:
-            del self.nearby[m]
-            for path in self._paired_of_model(m):
+        gone = [k for k, v in self.nearby.items() if now - v["seen"] > NEARBY_TTL]
+        for k in gone:
+            v = self.nearby.pop(k)
+            paths = [k] if v.get("owner") else [
+                q for q in self._paired_of_model(v["model"])
+                if str(self.devices[q].get("Address", "")).upper() not in self.irks]
+            for path in paths:
                 self.manual_off.discard(path)
                 self.offered.discard(path)
         # Background look-around (a short LE scan) only while no AirPods are
@@ -1089,7 +1246,7 @@ class Daemon:
 
     def state(self):
         now = time.time()
-        devs, pairable = [], []
+        devs, pairable, used = [], [], set()   # used: nearby entries that stand for a paired pair
         for path, p in self.devices.items():
             if not is_airpods(p):
                 continue
@@ -1101,7 +1258,9 @@ class Daemon:
                                      "model": title, "kind": kind, "pairing": path in self.pairing})
                 continue
             live = self.live.get(path, {})
-            near = self.nearby.get(pid) if pid is not None else None
+            near_key, near = self._near(path, pid)
+            if near_key is not None:
+                used.add(near_key)
             battery, charging, approx = live.get("battery"), live.get("charging"), False
             if not battery and near:
                 battery, charging, approx = near["battery"], near["charging"], True
@@ -1122,11 +1281,10 @@ class Daemon:
                 "autoConnect": str(p.get("Address", "")).upper() not in
                                {a.upper() for a in self.settings.get("manualOnly", [])},
             })
-        known = {d["modelId"] for d in devs}
-        nearby = [{"model": v["title"], "modelId": m, "kind": v["kind"], "battery": v["battery"],
+        nearby = [{"model": v["title"], "modelId": v["model"], "kind": v["kind"], "battery": v["battery"],
                    "charging": v["charging"], "lidOpen": v["lidOpen"], "rssi": v["rssi"],
-                   "paired": m in known}
-                  for m, v in self.nearby.items()]
+                   "paired": k in used}
+                  for k, v in self.nearby.items()]
         devs.sort(key=lambda d: (d["rank"], d["name"].lower()))
         return {
             "type": "state",

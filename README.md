@@ -129,6 +129,11 @@ is Bluetooth headsets on any OS; turn off `useMic` to keep your own mic.
   Bluetooth LE when the case opens or the Max wakes: model, battery (10 % steps),
   lid. Podbay scans for them briefly (6 s every 30 s) and only while no AirPods
   are connected, since scanning next to an audio stream can make it stutter.
+- **Whose pair:** those messages say only the model, from a random address.
+  While connected, your AirPods hand Podbay their identity key (IRK, kept in
+  `~/.local/state/podbay/keys.json`, owner-only), and from then on only messages
+  that key resolves count as yours; anyone else's show as "AirPods Pro 3 nearby".
+  Before the first connection, a message of your model counts only from close by.
 - **Pairing:** in pairing mode those messages carry the pair's classic address;
   Podbay searches classic Bluetooth; a device-specific Pair click authorizes
   pairing over it (AirPods do not pair audio over LE). The agent accepts only
