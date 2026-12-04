@@ -5,6 +5,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "Sprites.js" as Sprites
 import "Palette.js" as Palette
+import "DisplayText.js" as DisplayText
 
 // Bar button + panel for jvdp.podbay. State lives in Service.qml.
 //
@@ -131,10 +132,22 @@ Panel {
   // pairing), Settings.
   property string tab: "now"           // now | devices | settings | help
   property bool pairOpen: false        // "+ Pair new AirPods" expanded
+  property var watchingService: null
   readonly property bool showPairing: !!svc && (svc.devices.length === 0 || pairOpen
     || svc.pairable.length > 0 || svc.inPairingMode.length > 0 || svc.lookingForPair)
+  function syncPanelWatch() {
+    var next = opened ? svc : null
+    if (next === watchingService) return
+    if (watchingService) watchingService.openPanels = Math.max(0, watchingService.openPanels - 1)
+    watchingService = next
+    if (watchingService) watchingService.openPanels++
+  }
+  onSvcChanged: syncPanelWatch()
+  Component.onDestruction: {
+    if (watchingService) watchingService.openPanels = Math.max(0, watchingService.openPanels - 1)
+  }
   onOpenedChanged: {
-    if (svc) svc.watch(opened)
+    syncPanelWatch()
     if (!opened) { pairOpen = false; if (tab === "help") tab = "now" }
   }
 
@@ -440,7 +453,7 @@ Panel {
               id: pairNow
               width: parent.width
               iconText: "󰂰"
-              text: root.svc && root.svc.pairable.length && root.svc.pairable[0].pairing ? "Pairing…" : "Pair " + (root.svc && root.svc.pairable.length ? root.svc.pairable[0].name : "")
+              text: root.svc && root.svc.pairable.length && root.svc.pairable[0].pairing ? "Pairing…" : "Pair " + (root.svc && root.svc.pairable.length ? DisplayText.shared(root.svc.pairable[0].name, 80) : "")
               fontSize: Style.font.bodySmall
               foreground: root.fg
               fontFamily: root.fontFamily

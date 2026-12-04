@@ -120,8 +120,18 @@ class AapParseTest(unittest.TestCase):
         self.assertEqual(self.feed("040004000900 2e 32 000000".replace(" ", ""))["adaptiveLevel"], 50)
         self.assertEqual(self.feed("040004000900 2e c8 000000".replace(" ", ""))["adaptiveLevel"], 50)
 
+    def test_packet_from_previous_channel_cannot_recreate_live_state(self):
+        self.d.aap = {"/p": object()}
+        packet = bytes.fromhex("0400040009002801000000")
+        self.on_aap(self.d, "/p", packet, object())
+        self.assertEqual(self.d.live, {})
+        self.on_aap(self.d, "/p", packet, self.d.aap["/p"])
+        self.assertIs(self.d.live["/p"]["conversation"], True)
+
     def test_ear_report_reaches_policy(self):
         self.feed("0400040006000001")
+        self.assertEqual(self.d.ears, [["ear", "out"]])
+        self.feed("04000400060000ff")
         self.assertEqual(self.d.ears, [["ear", "out"]])
 
     def test_low_battery_event(self):

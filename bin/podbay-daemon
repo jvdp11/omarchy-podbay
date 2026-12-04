@@ -40,9 +40,11 @@ resumes exactly the players it paused.
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -189,6 +191,25 @@ KEYS_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
                          "podbay", "keys.json")
 AAP_RETRIES = 5          # reconnects of the AAP channel while the device stays connected
 STDIN_MAX = 1 << 20      # bytes of one unfinished command line
+OFFER_SECONDS = 15
+ADDRESS_RE = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
+
+
+def save_private_json(path, value):
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 class Audio:
@@ -206,26 +227,26 @@ class Audio:
         # a restart while connected still knows where to go back to.
         try:
             with open(self.STATE) as f:
-                self.previous = {k: v for k, v in json.load(f).items()
+                state = json.load(f)
+                self.previous = {k: v for k, v in state.items()
                                  if k in ("sink", "source") and isinstance(v, str)}
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError, RecursionError):
             self.previous = {}
 
     def _save(self):
         try:
-            os.makedirs(os.path.dirname(self.STATE), exist_ok=True)
-            tmp = self.STATE + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(self.previous, f)
-            os.replace(tmp, self.STATE)
+            save_private_json(self.STATE, self.previous)
+            return True
         except OSError as e:
             log("audio state", e)
+            return False
 
     def _json(self, what):
         try:
             out = subprocess.run(["pactl", "-f", "json", "list", what], capture_output=True,
                                  text=True, timeout=4).stdout
-            return json.loads(out or "[]")
+            data = json.loads(out or "[]")
+            return data if isinstance(data, list) else []
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return []
 
@@ -238,16 +259,22 @@ class Audio:
 
     def _node(self, what, match):
         for n in self._json(what + "s"):
+            if not isinstance(n, dict):
+                continue
             name = n.get("name", "")
-            if match(name) and not name.endswith(".monitor"):
-                return n.get("properties", {}).get("object.id"), name
+            props = n.get("properties")
+            if isinstance(name, str) and match(name) and not name.endswith(".monitor") and isinstance(props, dict):
+                return props.get("object.id"), name
         return None, None
 
     def _set(self, what, node_id, name):
         cmd = "omarchy-audio-output-set-default" if what == "sink" else "omarchy-audio-input-set-default"
+        if not re.fullmatch(r"[0-9]+", str(node_id)) or not isinstance(name, str) or name.startswith("-"):
+            return False
         try:
-            subprocess.run([cmd, str(node_id), name], timeout=10, capture_output=True)
-            return True
+            p = subprocess.run([cmd, str(node_id), name], timeout=10, capture_output=True)
+            # Omarchy's helpers deliberately suppress errors from individual audio commands.
+            return p.returncode == 0 and self._default(what) == name
         except (OSError, subprocess.TimeoutExpired) as e:
             log("audio", cmd, e)
             return False
@@ -272,28 +299,42 @@ class Audio:
                 continue
             if current and not current.startswith("bluez_"):
                 self.previous[what] = current
-                self._save()
-            self._set(what, node_id, name)
+                if not self._save():
+                    done = False
+                    continue
+            if not self._set(what, node_id, name):
+                done = False
         return done
 
     def give_back(self):
         for what, name in list(self.previous.items()):
             node_id, found = self._node(what, lambda n, name=name: n == name)
             current = self._default(what)
-            if node_id and (current.startswith("bluez_") or not current):
-                self._set(what, node_id, found)
-        self.previous = {}
+            if not current or current.startswith("bluez_"):
+                if not node_id or not self._set(what, node_id, found):
+                    continue
+            del self.previous[what]
         self._save()
+        return not self.previous
 
 
 def log(*a):
-    print("podbay:", *a, file=sys.stderr, flush=True)
+    print("podbay:", *(clean_label(v, 256) for v in a), file=sys.stderr, flush=True)
+
+
+def clean_label(value, limit):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", str(value)).strip()[:limit]
 
 
 def split_lines(buf, data):
-    """Complete lines in buf + data, and the unfinished rest to keep for the next read."""
+    """Return bounded complete lines; None means discard until the next newline."""
+    if buf is None:
+        _, sep, data = data.partition(b"\n")
+        if not sep:
+            return [], None
+        buf = b""
     *lines, rest = (buf + data).split(b"\n")
-    return lines, rest if len(rest) <= STDIN_MAX else b""
+    return [line for line in lines if len(line) <= STDIN_MAX], rest if len(rest) <= STDIN_MAX else None
 
 
 def pid_from_modalias(modalias):
@@ -469,28 +510,31 @@ class Agent(dbus.service.Object):
         p = self.d.devices.get(str(device), {})
         return str(device) in self.d.pairing or (bool(p.get("Paired")) and bool(p.get("Trusted")) and is_airpods(p))
 
-    def _check(self, device):
-        if not self._ours(device):
+    def _check(self, device, sender, pairing_only=False):
+        if not sender or sender != self.d.bus.get_name_owner(BLUEZ):
+            raise dbus.DBusException("org.bluez.Error.Rejected", "not from BlueZ")
+        allowed = str(device) in self.d.pairing if pairing_only else self._ours(device)
+        if not allowed:
             raise dbus.DBusException("org.bluez.Error.Rejected", "not an AirPods pairing")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Release(self):
         pass
 
-    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
-    def AuthorizeService(self, device, uuid):
-        self._check(device)
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="", sender_keyword="sender")
+    def AuthorizeService(self, device, uuid, sender=None):
+        self._check(device, sender)
         if str(uuid).lower() not in AUDIO_SERVICES:
             raise dbus.DBusException("org.bluez.Error.Rejected", "not an audio service")
 
-    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
-    def RequestPinCode(self, device):
-        self._check(device)
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s", sender_keyword="sender")
+    def RequestPinCode(self, device, sender=None):
+        self._check(device, sender, pairing_only=True)
         return "0000"
 
-    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
-    def RequestPasskey(self, device):
-        self._check(device)
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u", sender_keyword="sender")
+    def RequestPasskey(self, device, sender=None):
+        self._check(device, sender, pairing_only=True)
         return dbus.UInt32(0)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
@@ -501,13 +545,13 @@ class Agent(dbus.service.Object):
     def DisplayPinCode(self, device, pincode):
         pass
 
-    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
-    def RequestConfirmation(self, device, passkey):
-        self._check(device)
+    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="", sender_keyword="sender")
+    def RequestConfirmation(self, device, passkey, sender=None):
+        self._check(device, sender, pairing_only=True)
 
-    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
-    def RequestAuthorization(self, device):
-        self._check(device)
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="", sender_keyword="sender")
+    def RequestAuthorization(self, device, sender=None):
+        self._check(device, sender, pairing_only=True)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Cancel(self):
@@ -522,57 +566,70 @@ class AAP:
         self.d, self.path, self.address = daemon, path, address
         self.sock = None
         self.closed = False
+        self.lock = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         for attempt in range(3):
             if self.closed:
                 return
+            s = None
             try:
                 s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
                 s.settimeout(8)
                 s.connect((self.address, AAP_PSM))
                 s.settimeout(None)
-                self.sock = s
+                with self.lock:
+                    if self.closed:
+                        s.close()
+                        return
+                    self.sock = s
                 break
             except OSError as e:
+                if s is not None:
+                    s.close()
                 log("aap connect", self.address, e)
                 time.sleep(2 + attempt * 2)
-        if not self.sock:
+        else:
             GLib.idle_add(self.d.on_aap_state, self.path, False, self)
             return
         try:
             for pkt in (AAP_HANDSHAKE, AAP_FEATURES, AAP_NOTIFY, AAP_KEYS_REQUEST):
-                self.sock.send(pkt)
+                s.send(pkt)
                 time.sleep(0.15)
             GLib.idle_add(self.d.on_aap_state, self.path, True, self)
             while not self.closed:
-                data = self.sock.recv(1024)
+                data = s.recv(1024)
                 if not data:
                     break
-                GLib.idle_add(self.d.on_aap, self.path, bytes(data))
+                GLib.idle_add(self.d.on_aap, self.path, bytes(data), self)
         except OSError as e:
             if not self.closed:
                 log("aap read", self.address, e)
+        finally:
+            with self.lock:
+                self.sock = None
+            s.close()
         GLib.idle_add(self.d.on_aap_state, self.path, False, self)
 
     def send(self, data):
         try:
-            if self.sock:
-                self.sock.send(data)
-                return True
+            s = self.sock
+            if s and not self.closed:
+                return s.send(data, socket.MSG_DONTWAIT) == len(data)
         except OSError as e:
             log("aap send", self.address, e)
         return False
 
     def close(self):
-        self.closed = True
-        try:
+        with self.lock:
+            self.closed = True
             if self.sock:
-                self.sock.shutdown(socket.SHUT_RDWR)
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 self.sock.close()
-        except OSError:
-            pass
 
 
 class Daemon:
@@ -591,7 +648,7 @@ class Daemon:
         self.live = {}          # path -> AAP-derived state
         self.pairing = set()    # paths we are pairing
         self.manual_off = set() # paths the user disconnected; no offer until they leave
-        self.offered = set()    # paths offered since they appeared; no second offer until they leave
+        self.offered = {}       # path -> acceptance deadline; no second offer until they leave
         self.pair_window_at = {}  # model -> when its last pairing window opened
         self.bredr_until = 0      # classic-only scan: a pair just entered pairing mode
         self.pairing_mode = {}    # classic address -> (model, seen) from pairing-mode adverts, oldest first
@@ -619,12 +676,14 @@ class Daemon:
         om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OBJMGR)
         for path, ifaces in om.GetManagedObjects().items():
             self._ifaces_added(path, ifaces)
-        self.bus.add_signal_receiver(self._ifaces_added, "InterfacesAdded", OBJMGR)
-        self.bus.add_signal_receiver(self._ifaces_removed, "InterfacesRemoved", OBJMGR)
+        self.bus.add_signal_receiver(self._ifaces_added, "InterfacesAdded", OBJMGR, bus_name=BLUEZ)
+        self.bus.add_signal_receiver(self._ifaces_removed, "InterfacesRemoved", OBJMGR, bus_name=BLUEZ)
         self.bus.add_signal_receiver(self._props_changed, "PropertiesChanged", PROPS,
                                      bus_name=BLUEZ, path_keyword="path")
-        self.bus.add_signal_receiver(self._name_owner, "NameOwnerChanged", "org.freedesktop.DBus", arg0=BLUEZ)
-        self.bus.add_signal_receiver(self._prepare_for_sleep, "PrepareForSleep", "org.freedesktop.login1.Manager")
+        self.bus.add_signal_receiver(self._name_owner, "NameOwnerChanged", "org.freedesktop.DBus",
+                                     bus_name="org.freedesktop.DBus", arg0=BLUEZ)
+        self.bus.add_signal_receiver(self._prepare_for_sleep, "PrepareForSleep", "org.freedesktop.login1.Manager",
+                                     bus_name="org.freedesktop.login1")
 
         self.agent = Agent(self.bus, self)
         try:
@@ -636,6 +695,8 @@ class Daemon:
         for path, p in self.devices.items():
             if p.get("Connected") and is_airpods(p):
                 self._start_aap(path)
+        if self.audio.previous and not self._connected_airpods():
+            GLib.timeout_add(800, self._restore_audio)
 
         GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, self._stdin)
         GLib.timeout_add_seconds(1, self._tick)
@@ -682,8 +743,15 @@ class Daemon:
     def _ifaces_removed(self, path, ifaces):
         path = str(path)
         if DEVICE in ifaces:
-            self.devices.pop(path, None)
+            p = self.devices.pop(path, {})
             self._stop_aap(path)
+            self.nearby.pop(path, None)
+            self.pairing.discard(path)
+            self.offered.pop(path, None)
+            self.manual_off.discard(path)
+            self.quiet_off.discard(path)
+            if p.get("Connected") and is_airpods(p) and not self._connected_airpods():
+                GLib.timeout_add(800, self._restore_audio)
         if ADAPTER in ifaces and path == self.adapter_path:
             self.adapter_path = None
             self.adapter = {}
@@ -721,8 +789,8 @@ class Daemon:
             elif not changed["Connected"]:
                 self._maybe_dropped(path)
                 self._stop_aap(path)
-                if not any(d.get("Connected") and is_airpods(d) for d in self.devices.values()):
-                    GLib.timeout_add(800, lambda: self.audio.give_back() or False)
+                if not self._connected_airpods():
+                    GLib.timeout_add(800, self._restore_audio)
         if "Paired" in changed or "Name" in changed or "Modalias" in changed:
             self._maybe_autopair(path)
         if is_airpods(p) or "ManufacturerData" not in changed:
@@ -796,20 +864,19 @@ class Daemon:
     def _load_keys(self):
         try:
             with open(KEYS_FILE) as f:
-                return {str(a).upper(): bytes.fromhex(k) for a, k in json.load(f).items()
-                        if len(bytes.fromhex(k)) == 16}
-        except (OSError, ValueError, AttributeError, TypeError):
+                data = json.load(f)
+        except (OSError, ValueError, RecursionError):
             return {}
+        keys = {}
+        for a, k in data.items() if isinstance(data, dict) else ():
+            if ADDRESS_RE.fullmatch(a.upper()) and isinstance(k, str) and re.fullmatch(r"[0-9a-fA-F]{32}", k):
+                keys[a.upper()] = bytes.fromhex(k)
+        return keys
 
     def _save_keys(self):
         """Keys identify the pair wherever it goes: owner-only file."""
         try:
-            os.makedirs(os.path.dirname(KEYS_FILE), exist_ok=True)
-            tmp = KEYS_FILE + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump({a: k.hex() for a, k in self.irks.items()}, f)
-            os.replace(tmp, KEYS_FILE)
+            save_private_json(KEYS_FILE, {a: k.hex() for a, k in self.irks.items()})
         except OSError as e:
             log("keys", e)
 
@@ -858,15 +925,23 @@ class Daemon:
                 continue
             if any(self._rank(q) <= self._rank(path) for q in connected):
                 continue  # you prefer the pair you're using
-            self.offered.add(path)
+            self.offered[path] = time.monotonic() + OFFER_SECONDS
             self.event("offer", address=str(p.get("Address", "")), title=self._title(path))
             return
 
     def accept(self, path):
         """Yes to an offer: connect, and take over from a pair you prefer less."""
-        if path not in self.offered or self.devices.get(path, {}).get("Connected"):
+        p = self.devices.get(path, {})
+        if self.offered.get(path, 0) <= time.monotonic() or p.get("Connected") or not p.get("Paired") or not p.get("Trusted"):
             return
-        self.connect(path, replace=[q for q in self._connected_airpods() if self._rank(q) > self._rank(path)])
+        if not self.settings["autoConnect"] or path in self.manual_off or any(
+                a.upper() == str(p.get("Address", "")).upper() for a in self.settings["manualOnly"]):
+            return
+        connected = self._connected_airpods()
+        if any(self._rank(q) <= self._rank(path) for q in connected):
+            return
+        self.offered[path] = 0  # consume, while still suppressing offers until it goes away
+        self.connect(path, replace=connected)
 
     def _maybe_autopair(self, path):
         # Discovery/name/advertisement data are unauthenticated. In particular,
@@ -880,12 +955,15 @@ class Daemon:
 
     def _fail(self, what, path):
         def handler(e):
+            if what == "Pair":
+                self.pairing.discard(path)
             name = e.get_dbus_name() if hasattr(e, "get_dbus_name") else ""
             if name.endswith("AlreadyConnected") or name.endswith("AlreadyExists"):
+                self.emit()
                 return
-            self.error = "%s %s: %s" % (what, self._title(path), e.get_dbus_message() if hasattr(e, "get_dbus_message") else e)
+            detail = clean_label(e.get_dbus_message() if hasattr(e, "get_dbus_message") else e, 160)
+            self.error = "%s %s: %s" % (what, self._title(path), detail)
             log(self.error)
-            self.pairing.discard(path)
             self.emit()
         return handler
 
@@ -913,7 +991,7 @@ class Daemon:
 
     def pair(self, path):
         p = self.devices.get(path, {})
-        if not is_airpods(p) or p.get("Paired") or "Class" not in p or str(p.get("AddressType", "public")) != "public":
+        if path in self.pairing or not is_airpods(p) or p.get("Paired") or "Class" not in p or str(p.get("AddressType", "public")) != "public":
             return
         self.error = ""
         self.pairing.add(path)
@@ -921,6 +999,8 @@ class Daemon:
         self.emit()
 
         def paired():
+            if path not in self.pairing or self.devices.get(path) is not p:
+                return
             self.pairing.discard(path)
             try:
                 dbus.Interface(self.bus.get_object(BLUEZ, path), PROPS).Set(DEVICE, "Trusted", True)
@@ -929,15 +1009,25 @@ class Daemon:
             self.event("paired", title=self._title(path))
             self.connect(path)
 
-        self._dev(path).Pair(reply_handler=paired, error_handler=self._fail("Pair", path), timeout=60)
+        try:
+            self._dev(path).Pair(reply_handler=paired, error_handler=self._fail("Pair", path), timeout=60)
+        except dbus.DBusException:
+            self.pairing.discard(path)
+            raise
 
     def forget(self, path):
+        addr = str(self.devices.get(path, {}).get("Address", "")).upper()
         self.quiet_off.add(path)
-        self._stop_aap(path)
         try:
             dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), ADAPTER).RemoveDevice(path)
         except dbus.DBusException as e:
+            self.quiet_off.discard(path)
             self._fail("Forget", path)(e)
+        else:
+            self._stop_aap(path)
+            if self.irks.pop(addr, None) is not None:
+                self.rpa_owner.clear()
+                self._save_keys()
 
     def set_mode(self, path, mode):
         if mode not in MODE_BYTE:
@@ -1063,6 +1153,11 @@ class Daemon:
         GLib.timeout_add(1000, lambda: self._route_audio(path, tries - 1) and False)
         return False
 
+    def _restore_audio(self, tries=5):
+        if not self._connected_airpods() and self.audio.previous and not self.audio.give_back() and tries > 0:
+            GLib.timeout_add_seconds(2, self._restore_audio, tries - 1)
+        return False
+
     # ---- AAP -----------------------------------------------------------------
 
     def _start_aap(self, path):
@@ -1098,10 +1193,10 @@ class Daemon:
         self.emit()
         return False
 
-    def on_aap(self, path, data):
-        st = self.live.setdefault(path, {})
-        if len(data) < 7 or data[:4] != AAP_HEADER:
+    def on_aap(self, path, data, conn=None):
+        if (conn is not None and self.aap.get(path) is not conn) or len(data) < 7 or data[:4] != AAP_HEADER:
             return False
+        st = self.live.setdefault(path, {})
         op = data[4] | (data[5] << 8)
         if op == 0x04 and len(data) >= 7:  # battery
             batt, chg = {}, {}
@@ -1111,8 +1206,8 @@ class Daemon:
                 if i + 3 >= len(data):
                     break
                 comp, level, status = data[i], data[i + 2], data[i + 3]
-                key = names.get(comp, "c%d" % comp)
-                if status != 0x04 and level <= 100:  # 0x04 = not connected
+                key = names.get(comp)
+                if key and status != 0x04 and level <= 100:  # 0x04 = not connected
                     batt[key] = level
                     chg[key] = status == 0x01
                 i += 5
@@ -1122,8 +1217,9 @@ class Daemon:
                     self.event("lowbattery", title=self._title(path), part=part, level=level)
         elif op == 0x06 and len(data) >= 8:  # ear detection
             where = {0: "ear", 1: "out", 2: "case"}
-            st["ear"] = [where.get(data[6], "?"), where.get(data[7], "?")]
-            self._on_ear(path, st["ear"])
+            if data[6] in where and data[7] in where:
+                st["ear"] = [where[data[6]], where[data[7]]]
+                self._on_ear(path, st["ear"])
         elif op == 0x09 and len(data) >= 8:  # control setting
             if data[6] == 0x0D and data[7] in MODE_NAME:
                 st["mode"] = MODE_NAME[data[7]]
@@ -1134,7 +1230,7 @@ class Daemon:
         elif op == 0x31:  # proximity keys
             irk = parse_keys(data).get(KEY_IRK)
             addr = str(self.devices.get(path, {}).get("Address", "")).upper()
-            if irk and len(irk) == 16 and addr and self.irks.get(addr) != irk:
+            if irk and len(irk) == 16 and ADDRESS_RE.fullmatch(addr) and self.devices[path].get("Paired") and self.irks.get(addr) != irk:
                 self.irks[addr] = irk
                 self.rpa_owner.clear()
                 self._save_keys()
@@ -1175,7 +1271,7 @@ class Daemon:
                 if str(self.devices[q].get("Address", "")).upper() not in self.irks]
             for path in paths:
                 self.manual_off.discard(path)
-                self.offered.discard(path)
+                self.offered.pop(path, None)
         # Background look-around (a short LE scan) only while no AirPods are
         # connected: scanning next to an A2DP stream can make audio stutter.
         busy = any(p.get("Connected") and is_airpods(p) for p in self.devices.values())
@@ -1242,7 +1338,7 @@ class Daemon:
 
     def _title(self, path):
         p = self.devices.get(path, {})
-        return str(p.get("Alias") or p.get("Name") or model_info(pid_from_modalias(p.get("Modalias")))[0])
+        return clean_label(p.get("Alias") or p.get("Name") or "", 80) or model_info(pid_from_modalias(p.get("Modalias")))[0]
 
     def state(self):
         now = time.time()
@@ -1320,6 +1416,8 @@ class Daemon:
 
     def _path_for(self, address):
         address = str(address or "").upper()
+        if not ADDRESS_RE.fullmatch(address):
+            return None
         for path, p in self.devices.items():
             if str(p.get("Address", "")).upper() == address:
                 return path
@@ -1339,7 +1437,9 @@ class Daemon:
         for line in lines:
             try:
                 cmd = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(cmd, dict):
                 continue
             try:
                 self.handle(cmd)
@@ -1361,23 +1461,26 @@ class Daemon:
             for k in ("autoConnect", "useOutput", "useMic"):
                 if isinstance(cmd.get(k), bool):
                     self.settings[k] = cmd[k]
-            if cmd.get("earPause") in EAR_PAUSE:
+            if cmd.get("earPause") in EAR_PAUSE and cmd["earPause"] != self.settings["earPause"]:
                 self.settings["earPause"] = cmd["earPause"]
+                for ear in self.ear.values():
+                    ear.settle_at = None
             for k in ("order", "manualOnly"):
                 if isinstance(cmd.get(k), list):
-                    self.settings[k] = [str(a)[:17] for a in cmd[k][:32]]
+                    self.settings[k] = list(dict.fromkeys(
+                        a.upper() for a in cmd[k][:128] if isinstance(a, str) and ADDRESS_RE.fullmatch(a.upper())))[:32]
         elif c == "power":
             dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), PROPS).Set(
                 ADAPTER, "Powered", dbus.Boolean(bool(cmd.get("on"))))
-        elif path and c == "connect":
+        elif path and c == "connect" and self.devices[path].get("Paired") and is_airpods(self.devices[path]):
             self.connect(path)
         elif path and c == "accept":
             self.accept(path)
-        elif path and c == "disconnect":
+        elif path and c == "disconnect" and is_airpods(self.devices[path]):
             self.disconnect(path)
         elif path and c == "pair":
             self.pair(path)
-        elif path and c == "forget":
+        elif path and c == "forget" and self.devices[path].get("Paired") and is_airpods(self.devices[path]):
             self.forget(path)
         elif path and c == "mode":
             self.set_mode(path, str(cmd.get("mode")))

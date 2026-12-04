@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "DisplayText.js" as DisplayText
 
 // Owns Podbay's state, once for all bars/monitors. Runs bin/podbay-daemon
 // (BlueZ + AAP) and talks JSON lines with it: state in, commands out.
@@ -22,7 +23,7 @@ Item {
   readonly property string home: String(Quickshell.env("HOME") || "")
   readonly property string prefsPath: home + "/.config/omarchy/omarchy-podbay.json"
   readonly property string themePath: home + "/.local/state/omarchy/current/theme/colors.toml"
-  readonly property string binDir: String(Qt.resolvedUrl("bin")).replace(/^file:\/\//, "")
+  readonly property string binDir: decodeURIComponent(String(Qt.resolvedUrl("bin")).replace(/^file:\/\//, ""))
 
   // ---- State from the daemon ------------------------------------------------
   property var devices: []      // paired AirPods
@@ -47,11 +48,13 @@ Item {
   property bool soundReactive: true  // pixels dance to the music (panel open only)
   property string earPause: "one"  // pause media when one bud comes out | both | off
   property bool barPercent: true   // battery percentage beside the bar icon
-  property bool panelOpen: false
+  property int openPanels: 0
+  readonly property bool panelOpen: openPanels > 0
   property var levels: []         // 8 bands 0..1 from bin/podbay-levels
   property var order: []          // addresses, most preferred first
   property var manualOnly: []     // addresses we never ask about
   property var lastSeen: ({})     // address -> epoch of last connection
+  property bool prefsReady: false
 
   // ---- Theme palette (colors.toml), for the pixel art -------------------------
   property var themeColors: ({})
@@ -82,17 +85,20 @@ Item {
   function connectDevice(address) { send({ cmd: "connect", address: address }) }
   // Yes to the "detected, connect?" notification. Only a pair the daemon
   // offered is connected, so a stray IPC call can't connect anything else.
-  function acceptOffer(address) { send({ cmd: "accept", address: String(address).slice(0, 17) }) }
+  function acceptOffer(address) {
+    var valid = DisplayText.address(address)
+    if (valid) send({ cmd: "accept", address: valid })
+  }
 
   readonly property int offerSeconds: 15
 
   // "AirPods Max 2 detected · Connect?" with Connect and Ignore. It goes away
-  // by itself after offerSeconds, which counts as Ignore. Shown also with
-  // notifications off: it replaces connecting by itself.
+  // by itself after offerSeconds, which counts as Ignore.
   function offerConnect(address, title) {
-    if (!/^[0-9A-Fa-f:]{17}$/.test(String(address))) return
+    address = DisplayText.address(address)
+    if (!notify || !address) return
     Quickshell.execDetached(["omarchy-notification-send", "-g", "󰋋", "-t", String(offerSeconds * 1000), "--transient",
-      String(title || "AirPods").slice(0, 60) + " detected", "Connect?",
+      DisplayText.notificationTitle(title, 60) + " detected", "Connect?",
       "--action", "Connect", "omarchy-shell", "jvdp.podbay", "accept",
       "--action", "Ignore", "true",
       "--with", String(address)])
@@ -100,10 +106,7 @@ Item {
   function disconnectDevice(address) { send({ cmd: "disconnect", address: address }) }
   function pairDevice(address) { send({ cmd: "pair", address: address }) }
   function forgetDevice(address) { send({ cmd: "forget", address: address }) }
-  function watch(on) {
-    panelOpen = !!on
-    send({ cmd: "watch", on: !!on })
-  }
+  onPanelOpenChanged: send({ cmd: "watch", on: panelOpen })
   function lookForPair(seconds) { send({ cmd: "pairwindow", seconds: seconds || 60 }) }
   function clearError() { send({ cmd: "clearerror" }) }
   function routeAudio(address) { send({ cmd: "route", address: address }) }
@@ -227,8 +230,8 @@ Item {
   // Bar tooltip: name and state, then each battery, then the mode.
   function tooltipText() {
     var d = primary
-    if (!d) return statusText()
-    var lines = [d.name + " · " + (d.connected ? "connected" : (d.nearby ? "nearby" : "not connected"))]
+    if (!d) return DisplayText.shared(statusText(), 100)
+    var lines = [DisplayText.shared(d.name, 80) + " · " + (d.connected ? "connected" : (d.nearby ? "nearby" : "not connected"))]
     var b = d.battery || {}, c = d.charging || {}, parts = []
     var names = { single: d.kind === "max" ? "Battery" : "Buds", left: "L", right: "R", case: "Case" }
     ;["single", "left", "right", "case"].forEach(function(k) {
@@ -248,6 +251,7 @@ Item {
   }
 
   function savePrefs() {
+    if (!prefsReady || home === "") return
     prefsFile.setText(JSON.stringify({
       autoConnect: autoConnect, autoPair: autoPair, notify: notify, useOutput: useOutput, useMic: useMic,
       order: order, manualOnly: manualOnly, lastSeen: lastSeen, soundReactive: soundReactive,
@@ -256,8 +260,10 @@ Item {
   }
 
   function loadPrefs(text) {
+    if (text.length > 65536) return
     var p = {}
     try { p = JSON.parse(text) } catch (e) { p = {} }
+    if (!p || typeof p !== "object" || Array.isArray(p)) return
     if (typeof p.autoConnect === "boolean") autoConnect = p.autoConnect
     // Legacy autoPair settings cannot approve an unknown Bluetooth device.
     autoPair = false
@@ -267,9 +273,9 @@ Item {
     if (typeof p.soundReactive === "boolean") soundReactive = p.soundReactive
     if (["one", "both", "off"].indexOf(p.earPause) >= 0) earPause = p.earPause
     if (typeof p.barPercent === "boolean") barPercent = p.barPercent
-    if (Array.isArray(p.order)) order = p.order.filter(function(a) { return typeof a === "string" }).slice(0, 32)
-    if (Array.isArray(p.manualOnly)) manualOnly = p.manualOnly.filter(function(a) { return typeof a === "string" }).slice(0, 32)
-    if (p.lastSeen && typeof p.lastSeen === "object") lastSeen = p.lastSeen
+    if (Array.isArray(p.order)) order = DisplayText.addresses(p.order)
+    if (Array.isArray(p.manualOnly)) manualOnly = DisplayText.addresses(p.manualOnly)
+    lastSeen = DisplayText.seenTimes(p.lastSeen, Date.now() / 1000)
     sendSettings()
   }
 
@@ -287,7 +293,7 @@ Item {
   function notifyUser(title, body, urgency) {
     if (!notify) return
     Quickshell.execDetached(["omarchy-notification-send", "-g", "󰋋", "-u", urgency || "normal",
-      String(title).slice(0, 80), String(body).slice(0, 160)])
+      DisplayText.notificationTitle(title, 80), DisplayText.shared(body, 160)])
   }
 
   function partName(part) {
@@ -311,8 +317,9 @@ Item {
       if (!before[d.address]) {
         var seen = {}
         for (var k in lastSeen) seen[k] = lastSeen[k]
-        seen[d.address] = Math.round(Date.now() / 1000)
-        lastSeen = seen
+        var now = Math.floor(Date.now() / 1000)
+        seen[d.address] = now
+        lastSeen = DisplayText.seenTimes(seen, now)
         savePrefs()
         var lvl = batteryLevel(d)
         notifyUser(d.name, "Connected" + (lvl >= 0 ? " · " + lvl + "%" : ""))
@@ -339,12 +346,12 @@ Item {
   Process {
     id: daemon
     command: ["python3", root.binDir + "/podbay-daemon"]
-    running: true
     stdinEnabled: true
     stdout: SplitParser {
       onRead: function(line) {
         var msg
         try { msg = JSON.parse(line) } catch (e) { return }
+        if (!msg || typeof msg !== "object") return
         if (msg.type === "state") root.onState(msg)
         else if (msg.type === "event") root.onEvent(msg)
       }
@@ -355,12 +362,15 @@ Item {
         console.log("[jvdp.podbay]", line)
       }
     }
+    onStarted: {
+      root.sendSettings()
+      root.send({ cmd: "watch", on: root.panelOpen })
+    }
     onRunningChanged: {
       root.daemonUp = running
       if (running) {
         root.daemonError = ""
         root.daemonStartedAt = Date.now()
-        Qt.callLater(root.sendSettings)
       } else {
         if (Date.now() - root.daemonStartedAt > 30000) root.restartDelay = 5000   // it stayed up: start over
         restartTimer.interval = root.restartDelay
@@ -391,7 +401,11 @@ Item {
     path: root.prefsPath
     printErrors: false
     atomicWrites: true
-    onLoaded: root.loadPrefs(text())
+    onLoaded: {
+      root.loadPrefs(text())
+      root.startDaemon()
+    }
+    onLoadFailed: root.startDaemon()
   }
 
   FileView {
@@ -417,8 +431,14 @@ Item {
     onRunningChanged: if (!running) root.levels = []
   }
 
+  function startDaemon() {
+    if (prefsReady) return
+    prefsReady = true
+    daemon.running = true
+  }
+
   Component.onCompleted: {
-    if (root.home === "") return
+    if (root.home === "") { root.startDaemon(); return }
     prefsFile.reload()
     themeFile.reload()
   }

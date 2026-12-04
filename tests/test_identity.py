@@ -2,16 +2,17 @@
 resolves count as ours; someone else's AirPods of the same model do not."""
 import ast
 import pathlib
+import re
 import types
 import unittest
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / "bin/podbay-daemon"
 tree = ast.parse(SOURCE.read_text())
 WANT = {"_aes_tables", "_xtime", "aes128_encrypt", "rpa_matches", "parse_keys", "is_airpods",
-        "pid_from_modalias", "AES_SBOX", "GUESS_RSSI", "RPA_CACHE_MAX"}
+        "pid_from_modalias", "AES_SBOX", "GUESS_RSSI", "RPA_CACHE_MAX", "ADDRESS_RE"}
 body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in WANT)
         or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in WANT for t in n.targets))]
-ns = {}
+ns = {"re": re}
 exec(compile(ast.Module(body=body, type_ignores=[]), str(SOURCE), "exec"), ns)
 
 

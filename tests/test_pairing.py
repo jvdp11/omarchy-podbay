@@ -7,9 +7,9 @@ from unittest.mock import Mock
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / "bin/podbay-daemon"
 tree = ast.parse(SOURCE.read_text())
-ns = {"time": time, "dbus": types.SimpleNamespace(DBusException=RuntimeError)}
+ns = {"time": time, "dbus": types.SimpleNamespace(DBusException=RuntimeError), "BLUEZ": "org.bluez"}
 functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("is_airpods", "pid_from_modalias", "split_lines")]
-constants = [n for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id in ("AUDIO_SERVICES", "STDIN_MAX", "PAIRING_MODE_TTL", "PAIRING_MODE_MAX", "PAIRING_EVENT_GAP", "AAP_RETRIES") for x in n.targets)]
+constants = [n for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id in ("AUDIO_SERVICES", "STDIN_MAX", "PAIRING_MODE_TTL", "PAIRING_MODE_MAX", "PAIRING_EVENT_GAP", "AAP_RETRIES", "OFFER_SECONDS") for x in n.targets)]
 exec(compile(ast.Module(body=constants + functions, type_ignores=[]), str(SOURCE), "exec"), ns)
 
 def method(class_name, name):
@@ -26,7 +26,10 @@ class PairingTests(unittest.TestCase):
         lines, rest = split(b"", b'{"a":1}\n{"b"')
         self.assertEqual((lines, rest), ([b'{"a":1}'], b'{"b"'))
         self.assertEqual(split(rest, b':2}\n'), ([b'{"b":2}'], b""))
-        self.assertEqual(split(b"", b"x" * (ns["STDIN_MAX"] + 1)), ([], b""))
+        oversized = b"x" * (ns["STDIN_MAX"] + 1)
+        self.assertEqual(split(b"", oversized), ([], None))
+        self.assertEqual(split(None, b'suffix\n{"b":2}\n'), ([b'{"b":2}'], b""))
+        self.assertEqual(split(b"", oversized + b'\n{"b":2}\n'), ([b'{"b":2}'], b""))
 
     def test_pairing_mode_is_bounded_and_rate_limited(self):
         fake = types.SimpleNamespace(pairing_mode={}, pairing_event_at={})
@@ -58,6 +61,18 @@ class PairingTests(unittest.TestCase):
             auth(fake, "chosen", "00001124-0000-1000-8000-00805f9b34fb")
         auth(fake, "chosen", "0000110b-0000-1000-8000-00805f9b34fb")
 
+    def test_agent_verifies_the_current_bluez_sender_and_pairing_state(self):
+        fake = types.SimpleNamespace(d=types.SimpleNamespace(bus=Mock(), pairing={"/chosen"}), _ours=Mock(return_value=True))
+        fake.d.bus.get_name_owner.return_value = ":1.10"
+        check = method("Agent", "_check")
+        for sender in (None, ":1.11"):
+            with self.assertRaises(RuntimeError):
+                check(fake, "/chosen", sender)
+        check(fake, "/trusted", ":1.10")
+        check(fake, "/chosen", ":1.10", pairing_only=True)
+        with self.assertRaises(RuntimeError):
+            check(fake, "/trusted", ":1.10", pairing_only=True)
+
     def test_only_trusted_pairs_auto_connect(self):
         fake = types.SimpleNamespace(devices={
             "trusted": {"Paired": True, "Trusted": True, "Modalias": "bluetooth:v004Cp2014d0A01"},
@@ -75,7 +90,7 @@ class PairingTests(unittest.TestCase):
                            "Modalias": "bluetooth:v004Cp202Dd0A01"}}
         fake = types.SimpleNamespace(
             devices=devices, settings={"autoConnect": True, "manualOnly": [], "order": []},
-            manual_off=set(), offered=set(), event=Mock(), connect=Mock(), _title=lambda path: "AirPods Max 2")
+            manual_off=set(), offered={}, event=Mock(), connect=Mock(), _title=lambda path: "AirPods Max 2")
         for name in ("_paired_of_model", "_rank", "_connected_airpods"):
             setattr(fake, name, types.MethodType(method("Daemon", name), fake))
         for k, v in over.items():
@@ -104,9 +119,22 @@ class PairingTests(unittest.TestCase):
         fake = self._appearing()
         accept(fake, "max")
         fake.connect.assert_not_called()
-        fake.offered.add("max")
+        method("Daemon", "_auto_connect")(fake, ["max"])
+        accept(fake, "max")
         accept(fake, "max")
         fake.connect.assert_called_once_with("max", replace=[])
+
+    def test_stale_offer_or_changed_preferences_cannot_connect(self):
+        accept = method("Daemon", "accept")
+        fake = self._appearing(offered={"max": time.monotonic() - 0.1})
+        accept(fake, "max")
+        fake.offered["max"] = time.monotonic() + 10
+        fake.settings["manualOnly"] = ["70:F9:4A:00:00:01"]
+        accept(fake, "max")
+        fake.settings["manualOnly"] = []
+        fake.devices["max"]["Trusted"] = False
+        accept(fake, "max")
+        fake.connect.assert_not_called()
 
 
 if __name__ == "__main__":
