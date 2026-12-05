@@ -1,8 +1,10 @@
-# Podbay
+# ![Podbay for Omarchy](docs/readme-banner.svg)
 
-AirPods for the [Omarchy](https://omarchy.org) bar: pixel-art AirPods in your
-theme colours, battery per bud and case, noise control, and AirPods that offer
-to connect when you open the case.
+**AirPods controls in your [Omarchy](https://omarchy.org) bar.** Check battery
+levels, switch listening modes, and connect when you open the case. Podbay’s
+pixel-art AirPods follow your current theme.
+
+[Install](#install) · [Bar controls](#usage) · [Settings](#settings) · [How it works](#how-it-works)
 
 ![Podbay panel](preview.png)
 
